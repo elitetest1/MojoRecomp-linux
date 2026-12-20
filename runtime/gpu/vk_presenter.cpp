@@ -1,20 +1,30 @@
 #include "vk_presenter.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
+#if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#if !defined(_WIN32)
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +33,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -39,6 +50,7 @@
 #include "../host/host_paths.h"
 #include "../host/crash_reporter.h"
 #include "../host/frame_rate_policy.h"
+#include "../host/window.h"
 #include "../host/presentation_metrics.h"
 #include "../host/stutter_profiler.h"
 #include "../host/system_font_atlas.h"
@@ -408,7 +420,11 @@ void AccumulatePerfDepthState(uint32_t depthControl, uint32_t stencilFront,
     state.scissorPixels = scissorPixels;
 }
 
+#if defined(_WIN32)
 HMODULE g_vulkanModule = nullptr;
+#else
+void* g_vulkanModule = nullptr;
+#endif
 VkInstance g_instance = VK_NULL_HANDLE;
 VkPhysicalDevice g_physicalDevice = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
@@ -908,7 +924,7 @@ bool TraceDrawFrame(uint64_t frame)
 
     static uint64_t tracedFrame = 0;
     static bool keyWasDown = false;
-    const bool keyDown = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+    const bool keyDown = HostWindow_KeyDown(HostKey::F12);
     if (keyDown && !keyWasDown)
     {
         // Input is sampled while the current guest frame is already being
@@ -951,8 +967,12 @@ void ReportFrontPixels(const uint8_t* pixels, uint64_t frame)
     }
     KLOG("[front probe] pixels frame=%llu count=%llu white=%llu black=%llu sameAsFirst=%llu "
          "min=%u,%u,%u,%u max=%u,%u,%u,%u hash=%016llX\n",
-         frame, count, white, black, same, lo[0],lo[1],lo[2],lo[3],
-         hi[0],hi[1],hi[2],hi[3],hash);
+         static_cast<unsigned long long>(frame),
+         static_cast<unsigned long long>(count),
+         static_cast<unsigned long long>(white),
+         static_cast<unsigned long long>(black),
+         static_cast<unsigned long long>(same), lo[0],lo[1],lo[2],lo[3],
+         hi[0],hi[1],hi[2],hi[3],static_cast<unsigned long long>(hash));
 
     // Optional raw GPU evidence, never in source/asset directories by default.
     // Caller supplies an existing ignored output directory. Top-down BGRA BMP.
@@ -981,21 +1001,38 @@ void ReportFrontPixels(const uint8_t* pixels, uint64_t frame)
         g_swapFormat != VK_FORMAT_B8G8R8A8_UNORM)
         return;
 
+    if (count > (UINT32_MAX - 54u) / 4u ||
+        g_internalExtent.width > static_cast<uint32_t>(INT32_MAX) ||
+        g_internalExtent.height > static_cast<uint32_t>(INT32_MAX))
+        return;
+
     const auto path = captureDir / ("front-" + std::to_string(frame) + ".bmp");
     std::ofstream output(path, std::ios::binary);
-    BITMAPFILEHEADER file{};
-    file.bfType = 0x4D42;
-    file.bfOffBits = sizeof(file) + sizeof(BITMAPINFOHEADER);
-    file.bfSize = file.bfOffBits + static_cast<DWORD>(count * 4);
-    BITMAPINFOHEADER info{};
-    info.biSize = sizeof(info);
-    info.biWidth = static_cast<LONG>(g_internalExtent.width);
-    info.biHeight = -static_cast<LONG>(g_internalExtent.height);
-    info.biPlanes = 1;
-    info.biBitCount = 32;
-    output.write(reinterpret_cast<const char*>(&file), sizeof(file));
-    output.write(reinterpret_cast<const char*>(&info), sizeof(info));
-    output.write(reinterpret_cast<const char*>(pixels), count * 4);
+    std::array<uint8_t, 54> header{};
+    const auto put16 = [&header](size_t offset, uint16_t value) {
+        header[offset] = static_cast<uint8_t>(value);
+        header[offset + 1] = static_cast<uint8_t>(value >> 8);
+    };
+    const auto put32 = [&header](size_t offset, uint32_t value) {
+        for (uint32_t byte = 0; byte < 4; ++byte)
+            header[offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
+    };
+    const uint32_t imageBytes = static_cast<uint32_t>(count * 4u);
+    header[0] = 'B';
+    header[1] = 'M';
+    put32(2, 54u + imageBytes);
+    put32(10, 54u);
+    put32(14, 40u);
+    put32(18, g_internalExtent.width);
+    put32(22, static_cast<uint32_t>(-
+        static_cast<int32_t>(g_internalExtent.height)));
+    put16(26, 1u);
+    put16(28, 32u);
+    put32(34, imageBytes);
+    output.write(reinterpret_cast<const char*>(header.data()),
+                 static_cast<std::streamsize>(header.size()));
+    output.write(reinterpret_cast<const char*>(pixels),
+                 static_cast<std::streamsize>(imageBytes));
     if (!output)
         KLOG("[front probe] capture write failed: %s\n", path.string().c_str());
 }
@@ -1067,11 +1104,19 @@ void ReportVulkanFailureResult(const char* call, VkResult result, const char* st
     const uint64_t frame = g_frames.load(std::memory_order_relaxed) + 1;
     const uint64_t sequence = g_draws;
     const char* name = VkResultName(result);
+#if defined(_WIN32)
     KLOG("[vulkan-error] call=%s result=%d name=%s frame=%llu sequence=%llu thread=%lu stage=%s\n",
          call, static_cast<int>(result), name,
          static_cast<unsigned long long>(frame),
          static_cast<unsigned long long>(sequence),
          static_cast<unsigned long>(GetCurrentThreadId()), stage);
+#else
+    KLOG("[vulkan-error] call=%s result=%d name=%s frame=%llu sequence=%llu thread=%zu stage=%s\n",
+         call, static_cast<int>(result), name,
+         static_cast<unsigned long long>(frame),
+         static_cast<unsigned long long>(sequence),
+         std::hash<std::thread::id>{}(std::this_thread::get_id()), stage);
+#endif
     mojorecomp::host::RecordVulkanFailure(
         call, static_cast<int32_t>(result), name, frame, sequence, stage);
 }
@@ -1470,13 +1515,14 @@ void ReportResolve(const uint32_t* regs, const ResolveSnapshot& snapshot)
         return;
     KLOG("[front probe] resolve frame=%llu key=%08X src=%u color0=%08X color1=%08X "
          "active=%08X depth=%08X clear=%08X control=%08X dest=%08X pitch=%08X "
-         "rect=%08X..%08X draws=%llu\n", snapshot.frameSeen, snapshot.key,
+         "rect=%08X..%08X draws=%llu\n",
+         static_cast<unsigned long long>(snapshot.frameSeen), snapshot.key,
          regs[xenos::kRbCopyControl] & 7u, regs[xenos::kRbColorInfo],
          regs[xenos::kRbColor1Info], g_activeColorInfo, regs[xenos::kRbDepthInfo],
          regs[xenos::kRbColorClear], regs[xenos::kRbCopyControl],
          regs[xenos::kRbCopyDestBase], regs[xenos::kRbCopyDestPitch],
          regs[xenos::kPaScWindowScissorTl], regs[xenos::kPaScWindowScissorBr],
-         g_draws);
+         static_cast<unsigned long long>(g_draws));
 }
 
 struct GuestTexture
@@ -1575,7 +1621,9 @@ PFN_vkGetPhysicalDeviceSurfaceSupportKHR p_vkGetPhysicalDeviceSurfaceSupportKHR 
 PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
 PFN_vkGetPhysicalDeviceSurfaceFormatsKHR p_vkGetPhysicalDeviceSurfaceFormatsKHR = nullptr;
 PFN_vkGetPhysicalDeviceSurfacePresentModesKHR p_vkGetPhysicalDeviceSurfacePresentModesKHR = nullptr;
+#if defined(_WIN32)
 PFN_vkCreateWin32SurfaceKHR p_vkCreateWin32SurfaceKHR = nullptr;
+#endif
 PFN_vkDestroySurfaceKHR p_vkDestroySurfaceKHR = nullptr;
 PFN_vkCreateDevice p_vkCreateDevice = nullptr;
 
@@ -12229,10 +12277,12 @@ bool EndFrameAndPresent(uint32_t frontBuffer, uint32_t width, uint32_t height)
     if (explicitFrontCapture)
         KLOG("[front probe] present frame=%llu front=%08X key=%08X current=%u "
              "seen=%llu copies=%llu generation=%llu source=%ux%u swap=%ux%u active=%08X\n",
-             currentFrame, frontBuffer, frontKey, haveCurrentFront,
-             frontSnapshot ? frontSnapshot->frameSeen : 0,
-             frontSnapshot ? frontSnapshot->copies : 0,
-             frontSnapshot ? frontSnapshot->coverageGeneration : 0,
+             static_cast<unsigned long long>(currentFrame), frontBuffer, frontKey,
+             haveCurrentFront,
+             static_cast<unsigned long long>(frontSnapshot ? frontSnapshot->frameSeen : 0),
+             static_cast<unsigned long long>(frontSnapshot ? frontSnapshot->copies : 0),
+             static_cast<unsigned long long>(
+                 frontSnapshot ? frontSnapshot->coverageGeneration : 0),
              sourceWidth, sourceHeight, g_outputExtent.width, g_outputExtent.height,
              g_activeColorInfo);
     if (triggeredFrontCapture)
@@ -12393,14 +12443,27 @@ bool VkPresenter_Init(void* nativeWindow, uint32_t width, uint32_t height)
     g_internalExtent = InternalExtentForLogical(width, height);
     g_outputExtent = {width, height};
 
+#if defined(_WIN32)
     g_vulkanModule = LoadLibraryW(L"vulkan-1.dll");
+#else
+    g_vulkanModule = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!g_vulkanModule)
     {
+#if defined(_WIN32)
         KLOG("Vulkan loader not found (vulkan-1.dll)\n");
+#else
+        KLOG("Vulkan loader not found (libvulkan.so.1)\n");
+#endif
         return false;
     }
+#if defined(_WIN32)
     p_vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         GetProcAddress(g_vulkanModule, "vkGetInstanceProcAddr"));
+#else
+    p_vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        dlsym(g_vulkanModule, "vkGetInstanceProcAddr"));
+#endif
     if (!p_vkGetInstanceProcAddr)
         return false;
     p_vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(
@@ -12414,10 +12477,23 @@ bool VkPresenter_Init(void* nativeWindow, uint32_t width, uint32_t height)
     app.pEngineName = "MojoRecomp";
     app.engineVersion = VK_MAKE_VERSION(0, 2, 0);
     app.apiVersion = VK_API_VERSION_1_3;
-    const char* instanceExtensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#if defined(_WIN32)
+    const char* instanceExtensions[] = {
+        VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    constexpr uint32_t instanceExtensionCount = 2;
+#else
+    uint32_t instanceExtensionCount = 0;
+    const char* const* instanceExtensions =
+        SDL_Vulkan_GetInstanceExtensions(&instanceExtensionCount);
+    if (!instanceExtensions || !instanceExtensionCount)
+    {
+        KLOG("SDL did not provide Vulkan instance extensions: %s\n", SDL_GetError());
+        return false;
+    }
+#endif
     VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instanceInfo.pApplicationInfo = &app;
-    instanceInfo.enabledExtensionCount = 2;
+    instanceInfo.enabledExtensionCount = instanceExtensionCount;
     instanceInfo.ppEnabledExtensionNames = instanceExtensions;
     VkResult result = p_vkCreateInstance(&instanceInfo, nullptr, &g_instance);
     if (result != VK_SUCCESS)
@@ -12440,17 +12516,24 @@ bool VkPresenter_Init(void* nativeWindow, uint32_t width, uint32_t height)
     loaded &= LoadInstance(p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     loaded &= LoadInstance(p_vkGetPhysicalDeviceSurfaceFormatsKHR, "vkGetPhysicalDeviceSurfaceFormatsKHR");
     loaded &= LoadInstance(p_vkGetPhysicalDeviceSurfacePresentModesKHR, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+#if defined(_WIN32)
     loaded &= LoadInstance(p_vkCreateWin32SurfaceKHR, "vkCreateWin32SurfaceKHR");
+#endif
     loaded &= LoadInstance(p_vkDestroySurfaceKHR, "vkDestroySurfaceKHR");
     loaded &= LoadInstance(p_vkCreateDevice, "vkCreateDevice");
     loaded &= LoadInstance(p_vkGetDeviceProcAddr, "vkGetDeviceProcAddr");
     if (!loaded)
         return false;
 
+#if defined(_WIN32)
     VkWin32SurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     surfaceInfo.hinstance = GetModuleHandleW(nullptr);
     surfaceInfo.hwnd = static_cast<HWND>(nativeWindow);
     if (p_vkCreateWin32SurfaceKHR(g_instance, &surfaceInfo, nullptr, &g_surface) != VK_SUCCESS)
+#else
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(nativeWindow),
+                                  g_instance, nullptr, &g_surface))
+#endif
         return false;
 
     uint32_t physicalCount = 0;
@@ -12824,7 +12907,7 @@ bool VkPresenter_Init(void* nativeWindow, uint32_t width, uint32_t height)
     StartEdramShaderPrewarmWorker();
     StartPipelinePrewarmWorker();
 
-    // Keep GDI font rasterization and DXC compilation out of the final-present
+    // Keep host font rasterization and DXC compilation out of the final-present
     // path. Vulkan objects and the tiny atlas upload remain lazy until Debug
     // Mode is first enabled.
     if (!PrepareDebugOverlayAssets())
@@ -14803,7 +14886,11 @@ void VkPresenter_Shutdown()
     if (g_instance && p_vkDestroyInstance)
         p_vkDestroyInstance(g_instance, nullptr);
     if (g_vulkanModule)
+#if defined(_WIN32)
         FreeLibrary(g_vulkanModule);
+#else
+        dlclose(g_vulkanModule);
+#endif
 
     g_active = false;
     g_frameOpen = false;

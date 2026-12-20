@@ -1,10 +1,6 @@
 #include "debug_mode.h"
 #include "debug_hotkey_sequence.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-
 #include "cpu/timebase.h"
 #include "audio/xaudio.h"
 #include "gpu/pm4.h"
@@ -95,23 +91,23 @@ void SetNotification(Notification notification, int64_t lifetimeMs = 2500) noexc
 
 struct KeyEdge
 {
-    int vk = 0;
+    HostKey key = HostKey::F1;
     bool down = false;
 };
 
 std::array<KeyEdge, 8> g_keys{{
-    {VK_F1, false}, {VK_F2, false}, {VK_F3, false},
-    {VK_F4, false}, {VK_F6, false}, {VK_F7, false},
-    {VK_F9, false}, {VK_F10, false},
+    {HostKey::F1, false}, {HostKey::F2, false}, {HostKey::F3, false},
+    {HostKey::F4, false}, {HostKey::F6, false}, {HostKey::F7, false},
+    {HostKey::F9, false}, {HostKey::F10, false},
 }};
 
-bool Pressed(int vk)
+bool Pressed(HostKey requestedKey)
 {
     for (auto& key : g_keys)
     {
-        if (key.vk != vk)
+        if (key.key != requestedKey)
             continue;
-        const bool now = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        const bool now = HostWindow_KeyDown(requestedKey);
         const bool edge = now && !key.down;
         key.down = now;
         return edge;
@@ -291,18 +287,17 @@ void PollHotkeys()
 
     // Debug keys are local to the game. Do not let F-keys typed in another
     // application mutate a running title in the background.
-    const HWND gameWindow = reinterpret_cast<HWND>(HostWindow_NativeHandle());
-    if (gameWindow && GetForegroundWindow() != gameWindow)
+    if (!HostWindow_AcceptsInput())
         return;
 
-    if (Pressed(VK_F9))
+    if (Pressed(HostKey::F9))
     {
         g_showPerformance.store(!g_showPerformance.load(std::memory_order_relaxed),
                                 std::memory_order_relaxed);
         LogState("perf-toggle");
     }
 
-    if (Pressed(VK_F1))
+    if (Pressed(HostKey::F1))
     {
         if (RegisterDebugActivationPress(g_debugActivationSequence, ClockMs(now)))
         {
@@ -329,7 +324,7 @@ void PollHotkeys()
 
     if (g_enabled.load(std::memory_order_relaxed))
     {
-        if (Pressed(VK_F2))
+        if (Pressed(HostKey::F2))
         {
             // One-way Unlock All. The guest-side handler consumes this request
             // on the active PPC thread and routes each missing move through the
@@ -338,7 +333,7 @@ void PollHotkeys()
             g_unlockAllRequested.store(true, std::memory_order_release);
             LogState("unlock-all-request");
         }
-        if (Pressed(VK_F3))
+        if (Pressed(HostKey::F3))
         {
             // Emulator-style turbo: accelerate the guest clock globally. The
             // display/vblank pump observes this flag too, so fixed-step gameplay
@@ -351,7 +346,7 @@ void PollHotkeys()
                                     : Notification::FastForwardDisabled);
             LogState(enabled ? "fast-forward-on" : "fast-forward-off");
         }
-        if (Pressed(VK_F4))
+        if (Pressed(HostKey::F4))
         {
             // One-way Unlock All Episodes. The guest-side handler resolves the
             // title's own 20 timeline level IDs and fills only missing entries in
@@ -360,7 +355,7 @@ void PollHotkeys()
             g_unlockAllEpisodesRequested.store(true, std::memory_order_release);
             LogState("unlock-all-episodes-request");
         }
-        if (Pressed(VK_F6))
+        if (Pressed(HostKey::F6))
         {
             const bool paused = !g_paused.load(std::memory_order_relaxed);
             g_paused.store(paused, std::memory_order_relaxed);
@@ -373,7 +368,7 @@ void PollHotkeys()
             SetNotification(paused ? Notification::Paused : Notification::Resumed);
             LogState("pause-toggle");
         }
-        if (Pressed(VK_F7) && g_paused.load(std::memory_order_relaxed))
+        if (Pressed(HostKey::F7) && g_paused.load(std::memory_order_relaxed))
         {
             mojorecomp::timebase::AdvanceDebugFrame(
                 mojorecomp::host::ActiveFrameRatePolicy().simulationHz);
@@ -381,7 +376,7 @@ void PollHotkeys()
             std::fprintf(stderr, "[debug] frame-step 1/%us\n",
                          mojorecomp::host::ActiveFrameRatePolicy().simulationHz);
         }
-        (void)Pressed(VK_F10); // Reserved for a verified restart-level hook.
+        (void)Pressed(HostKey::F10); // Reserved for a verified restart-level hook.
     }
 }
 

@@ -16,6 +16,7 @@
 #include "cpu/guest_fiber.h"
 #include "gpu/pm4.h"
 #include "host/frame_rate_policy.h"
+#include "host/byte_order.h"
 #include "kernel/guestcall.h"
 
 namespace {
@@ -93,7 +94,7 @@ void GpuPollBusyDelay(uint32_t microseconds) {
 uint32_t GuestLoadU32(uint32_t address) {
     uint32_t value;
     std::memcpy(&value, g_mojoGuestBase + address, sizeof(value));
-    return _byteswap_ulong(value);
+    return mojorecomp::host::ByteSwap32(value);
 }
 
 uint8_t GuestLoadU8(uint32_t address) {

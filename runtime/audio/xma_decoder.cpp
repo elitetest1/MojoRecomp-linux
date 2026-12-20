@@ -16,6 +16,7 @@
 #include "../kernel/memory.h"
 #include "../kernel/rcf_diagnostics.h"
 #include "../subtitles/subtitle_runtime.h"
+#include "../host/byte_order.h"
 
 #ifndef MOJORECOMP_HAS_FFMPEG
 #define MOJORECOMP_HAS_FFMPEG 0
@@ -57,13 +58,13 @@ std::array<std::atomic<bool>, kContextCount> g_subtitleActive{};
 uint32_t LoadGuestWord(uint32_t guest, uint32_t word)
 {
     const auto* p = reinterpret_cast<const uint32_t*>(g_guestMemory.Translate(guest));
-    return _byteswap_ulong(p[word]);
+    return mojorecomp::host::ByteSwap32(p[word]);
 }
 
 void StoreGuestWord(uint32_t guest, uint32_t word, uint32_t value)
 {
     auto* p = reinterpret_cast<uint32_t*>(g_guestMemory.Translate(guest));
-    p[word] = _byteswap_ulong(value);
+    p[word] = mojorecomp::host::ByteSwap32(value);
 }
 
 uint32_t PacketFrameOffset(const uint8_t* packet)

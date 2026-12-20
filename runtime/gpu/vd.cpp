@@ -1,14 +1,19 @@
 #include "vd.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -332,7 +337,11 @@ void GraphicsVblankPump()
 // delivered by the parser exactly where an INTERRUPT packet appears in the stream.
 void GraphicsProgressPump()
 {
+#if defined(_WIN32)
     SetThreadDescription(GetCurrentThread(), L"MojoRecomp PM4");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "MojoRecomp PM4");
+#endif
     GuestThreadContext threadContext(2, 0x10000, 64, 0xEF1);
     uint32_t lastPublishedRptr = 0xFFFFFFFFu;
     const bool periodicDiagnostics = CpPeriodicDiagnosticsEnabled();
@@ -346,9 +355,16 @@ void GraphicsProgressPump()
     g_graphicsPumpContext = &threadContext;
     Pm4_SetInterruptSink(DeliverCommandProcessorInterrupt);
     Pm4_SetInterruptWakeSink(WakeGraphicsProgressPump);
+#if defined(_WIN32)
     RendererProbe_Init();
+#endif
+#if defined(_WIN32)
     KLOG("graphics command processor pump started (PM4) tid=%lu\n",
          static_cast<unsigned long>(GetCurrentThreadId()));
+#else
+    KLOG("graphics command processor pump started (PM4) tid=%zu\n",
+         std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
 
     for (;;)
     {
@@ -445,7 +461,7 @@ void GraphicsProgressPump()
         }
 
         // When a pass just consumed everything currently published by the guest,
-        // immediately poll once more instead of voluntarily yielding the Windows
+        // immediately poll once more instead of yielding the host scheduler
         // quantum. Crash submits many small batches around a frame boundary; a
         // yield here can turn a sub-millisecond hand-off into scheduler jitter.
         // The very next empty poll still takes the precise 250 us idle wait, so

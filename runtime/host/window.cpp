@@ -282,6 +282,48 @@ bool HostWindow_AcceptsInput()
     return GetForegroundWindow() == window;
 }
 
+bool HostWindow_KeyDown(HostKey key)
+{
+    int virtualKey = 0;
+    const auto value = static_cast<uint8_t>(key);
+    const auto firstLetter = static_cast<uint8_t>(HostKey::A);
+    const auto lastLetter = static_cast<uint8_t>(HostKey::Z);
+    if (value >= firstLetter && value <= lastLetter)
+        virtualKey = 'A' + static_cast<int>(value - firstLetter);
+    else
+    {
+        switch (key)
+        {
+            case HostKey::Space: virtualKey = VK_SPACE; break;
+            case HostKey::Return: virtualKey = VK_RETURN; break;
+            case HostKey::Tab: virtualKey = VK_TAB; break;
+            case HostKey::LeftShift: virtualKey = VK_LSHIFT; break;
+            case HostKey::RightShift: virtualKey = VK_RSHIFT; break;
+            case HostKey::RightControl: virtualKey = VK_RCONTROL; break;
+            case HostKey::Up: virtualKey = VK_UP; break;
+            case HostKey::Down: virtualKey = VK_DOWN; break;
+            case HostKey::Left: virtualKey = VK_LEFT; break;
+            case HostKey::Right: virtualKey = VK_RIGHT; break;
+            case HostKey::Semicolon: virtualKey = VK_OEM_1; break;
+            case HostKey::Comma: virtualKey = VK_OEM_COMMA; break;
+            case HostKey::Period: virtualKey = VK_OEM_PERIOD; break;
+            case HostKey::RightBracket: virtualKey = VK_OEM_6; break;
+            case HostKey::LeftBracket: virtualKey = VK_OEM_4; break;
+            case HostKey::F1: virtualKey = VK_F1; break;
+            case HostKey::F2: virtualKey = VK_F2; break;
+            case HostKey::F3: virtualKey = VK_F3; break;
+            case HostKey::F4: virtualKey = VK_F4; break;
+            case HostKey::F6: virtualKey = VK_F6; break;
+            case HostKey::F7: virtualKey = VK_F7; break;
+            case HostKey::F9: virtualKey = VK_F9; break;
+            case HostKey::F10: virtualKey = VK_F10; break;
+            case HostKey::F12: virtualKey = VK_F12; break;
+            default: return false;
+        }
+    }
+    return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
 void HostWindow_SetTitle(const wchar_t* title)
 {
     const HWND window = g_window.load(std::memory_order_acquire);

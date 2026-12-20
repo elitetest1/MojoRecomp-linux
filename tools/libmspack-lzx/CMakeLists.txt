@@ -17,5 +17,9 @@ set_target_properties(mojorecomp_lzx PROPERTIES
     OUTPUT_NAME "mojorecomp-lzx"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    WINDOWS_EXPORT_ALL_SYMBOLS ON
-    C_VISIBILITY_PRESET hidden)
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
+if(WIN32)
+    set_target_properties(mojorecomp_lzx PROPERTIES C_VISIBILITY_PRESET hidden)
+else()
+    set_target_properties(mojorecomp_lzx PROPERTIES C_VISIBILITY_PRESET default)
+endif()

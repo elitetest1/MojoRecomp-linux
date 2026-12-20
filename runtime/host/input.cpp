@@ -3,10 +3,12 @@
 #include "window.h"
 #include "../debug_mode.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#endif
 
 #if defined(MOJORECOMP_HAS_SDL3)
 #include <SDL3/SDL.h>
@@ -14,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -26,6 +29,11 @@
 #include <vector>
 
 namespace {
+
+#if defined(__linux__) && defined(MOJORECOMP_HAS_SDL3)
+std::atomic<bool> g_sdlGamepadInitAttempted{false};
+std::atomic<bool> g_sdlGamepadInitialized{false};
+#endif
 
 constexpr uint16_t kDpadUp = 0x0001;
 constexpr uint16_t kDpadDown = 0x0002;
@@ -59,9 +67,9 @@ uint32_t InputPollCacheUs()
     return value;
 }
 
-bool Down(int key)
+bool Down(HostKey key)
 {
-    return (GetAsyncKeyState(key) & 0x8000) != 0;
+    return HostWindow_KeyDown(key);
 }
 
 uint16_t DiagnosticButtonByName(const std::string& name)
@@ -117,10 +125,9 @@ void ApplyDiagnosticAction(HostInputState& state, uint16_t button,
     }
 }
 
-// Keep the XInput dependency optional.  This lets the runtime build on a stock
-// Windows SDK and still accepts Xbox-compatible pads when the system DLL is
-// present.  PlayStation pads exposed through an XInput compatibility layer are
-// accepted by the same path.
+#if defined(_WIN32)
+// Keep the XInput dependency optional. This lets the Windows runtime accept
+// Xbox-compatible pads when the system DLL is present.
 struct XInputGamepadNative
 {
     uint16_t buttons;
@@ -225,6 +232,7 @@ uint8_t NormalizeJoyTrigger(DWORD value, UINT minimum, UINT maximum)
         return 0;
     return static_cast<uint8_t>(std::clamp(normalized * 255.0, 0.0, 255.0));
 }
+#endif
 
 #if defined(MOJORECOMP_HAS_SDL3)
 int16_t InvertSdlAxis(int16_t value)
@@ -279,6 +287,9 @@ bool MergeSdlGamepad(HostInputState& state, SDL_Gamepad* gamepad)
 
 bool EnsureSdlGamepadSubsystem()
 {
+#if defined(__linux__)
+    return g_sdlGamepadInitialized.load(std::memory_order_acquire);
+#else
     static bool initAttempted = false;
     static bool initialized = false;
     if (!initAttempted)
@@ -289,6 +300,7 @@ bool EnsureSdlGamepadSubsystem()
             std::fprintf(stderr, "[input] SDL3 gamepad init failed: %s\n", SDL_GetError());
     }
     return initialized;
+#endif
 }
 #endif
 
@@ -303,8 +315,10 @@ enum class ControllerBackend : uint8_t
 struct ControllerSelection
 {
     ControllerBackend backend = ControllerBackend::None;
-    UINT id = 0;
+    uint32_t id = 0;
+#if defined(_WIN32)
     JOYCAPSW caps{};
+#endif
 #if defined(MOJORECOMP_HAS_SDL3)
     SDL_Gamepad* gamepad = nullptr;
 #endif
@@ -314,7 +328,7 @@ struct ControllerSelection
 std::array<ControllerSelection, kHostInputPlayerCount> g_controllers{};
 std::mutex g_controllerMutex;
 
-bool ControllerIdInUse(ControllerBackend backend, UINT id, uint32_t exceptPlayer)
+bool ControllerIdInUse(ControllerBackend backend, uint32_t id, uint32_t exceptPlayer)
 {
     for (uint32_t player = 0; player < kHostInputPlayerCount; ++player)
     {
@@ -336,6 +350,7 @@ void ClearControllerSelection(ControllerSelection& selected)
     selected = {};
 }
 
+#if defined(_WIN32)
 void MergePov(HostInputState& state, DWORD pov)
 {
     if (pov == JOY_POVCENTERED || pov == 0xFFFFu)
@@ -418,6 +433,7 @@ bool MergeWinMmController(HostInputState& state, UINT id, const JOYCAPSW& caps)
             NormalizeJoyTrigger(info.dwVpos, caps.wVmin, caps.wVmax));
     return true;
 }
+#endif
 
 void MergeController(HostInputState& state, uint32_t playerIndex)
 {
@@ -425,7 +441,9 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
         return;
 
     std::lock_guard lock(g_controllerMutex);
+#if defined(_WIN32)
     const auto getState = GetXInput();
+#endif
     auto& selected = g_controllers[playerIndex];
 
     // Keep using the currently selected device while it is alive. If it is
@@ -439,8 +457,8 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
                      playerIndex + 1);
         ClearControllerSelection(selected);
     }
-    else
 #endif
+#if defined(_WIN32)
     if (selected.backend == ControllerBackend::XInput && getState)
     {
         XInputStateNative native{};
@@ -461,6 +479,7 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
                      playerIndex + 1, selected.id);
         ClearControllerSelection(selected);
     }
+#endif
 
     const auto now = std::chrono::steady_clock::now();
     if (now < selected.nextScan)
@@ -480,7 +499,7 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
         {
             for (int index = 0; index < count; ++index)
             {
-                const UINT id = static_cast<UINT>(ids[index]);
+                const uint32_t id = static_cast<uint32_t>(ids[index]);
                 if (ControllerIdInUse(ControllerBackend::SDL3, id, playerIndex))
                     continue;
                 SDL_Gamepad* gamepad = SDL_OpenGamepad(ids[index]);
@@ -509,6 +528,7 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
     }
 #endif
 
+#if defined(_WIN32)
     if (getState)
     {
         for (DWORD id = 0; id < 4; ++id)
@@ -554,37 +574,38 @@ void MergeController(HostInputState& state, uint32_t playerIndex)
         MergeWinMmController(state, id, selected.caps);
         return;
     }
+#endif
 }
 
 void MergeKeyboard(HostInputState& state, uint32_t playerIndex)
 {
     if (playerIndex == 1)
     {
-        if (Down('O')) state.buttons |= kA;
-        if (Down('P')) state.buttons |= kB;
-        if (Down('U')) state.buttons |= kX;
-        if (Down('Y')) state.buttons |= kY;
-        if (Down('H')) state.buttons |= kLeftShoulder;
-        if (Down(VK_OEM_1)) state.buttons |= kRightShoulder;
-        if (Down(VK_OEM_COMMA)) state.buttons |= kLeftThumb;
-        if (Down(VK_OEM_PERIOD)) state.buttons |= kRightThumb;
-        if (Down(VK_OEM_6)) state.buttons |= kStart;
-        if (Down(VK_OEM_4)) state.buttons |= kBack;
-        if (Down('N')) state.leftTrigger = 0xFF;
-        if (Down('M')) state.rightTrigger = 0xFF;
+        if (Down(HostKey::O)) state.buttons |= kA;
+        if (Down(HostKey::P)) state.buttons |= kB;
+        if (Down(HostKey::U)) state.buttons |= kX;
+        if (Down(HostKey::Y)) state.buttons |= kY;
+        if (Down(HostKey::H)) state.buttons |= kLeftShoulder;
+        if (Down(HostKey::Semicolon)) state.buttons |= kRightShoulder;
+        if (Down(HostKey::Comma)) state.buttons |= kLeftThumb;
+        if (Down(HostKey::Period)) state.buttons |= kRightThumb;
+        if (Down(HostKey::RightBracket)) state.buttons |= kStart;
+        if (Down(HostKey::LeftBracket)) state.buttons |= kBack;
+        if (Down(HostKey::N)) state.leftTrigger = 0xFF;
+        if (Down(HostKey::M)) state.rightTrigger = 0xFF;
 
-        const bool left = Down('J');
-        const bool right = Down('L');
-        const bool down = Down('K');
-        const bool up = Down('I');
-        if (Down(VK_RSHIFT))
+        const bool left = Down(HostKey::J);
+        const bool right = Down(HostKey::L);
+        const bool down = Down(HostKey::K);
+        const bool up = Down(HostKey::I);
+        if (Down(HostKey::RightShift))
         {
             if (up) state.buttons |= kDpadUp;
             if (down) state.buttons |= kDpadDown;
             if (left) state.buttons |= kDpadLeft;
             if (right) state.buttons |= kDpadRight;
         }
-        else if (Down(VK_RCONTROL))
+        else if (Down(HostKey::RightControl))
         {
             mojorecomp::input::MergeDigitalAxis(state.thumbRX, left, right);
             mojorecomp::input::MergeDigitalAxis(state.thumbRY, down, up);
@@ -597,45 +618,45 @@ void MergeKeyboard(HostInputState& state, uint32_t playerIndex)
         return;
     }
 
-    if (Down('F') || Down(VK_SPACE)) state.buttons |= kA;
-    if (Down('G')) state.buttons |= kB;
-    if (Down('R')) state.buttons |= kX;
-    if (Down('T')) state.buttons |= kY;
-    if (Down('Q')) state.buttons |= kLeftShoulder;
-    if (Down('E')) state.buttons |= kRightShoulder;
-    if (Down('X')) state.buttons |= kLeftThumb;
-    if (Down('V')) state.buttons |= kRightThumb;
-    if (Down(VK_RETURN)) state.buttons |= kStart;
-    if (Down(VK_TAB)) state.buttons |= kBack;
+    if (Down(HostKey::F) || Down(HostKey::Space)) state.buttons |= kA;
+    if (Down(HostKey::G)) state.buttons |= kB;
+    if (Down(HostKey::R)) state.buttons |= kX;
+    if (Down(HostKey::T)) state.buttons |= kY;
+    if (Down(HostKey::Q)) state.buttons |= kLeftShoulder;
+    if (Down(HostKey::E)) state.buttons |= kRightShoulder;
+    if (Down(HostKey::X)) state.buttons |= kLeftThumb;
+    if (Down(HostKey::V)) state.buttons |= kRightThumb;
+    if (Down(HostKey::Return)) state.buttons |= kStart;
+    if (Down(HostKey::Tab)) state.buttons |= kBack;
 
     // Arrow keys are the right stick by default. Shift+arrows become the D-pad,
     // matching the old MojoRecomp bindings.
-    const bool shift = Down(VK_LSHIFT);
+    const bool shift = Down(HostKey::LeftShift);
     if (shift)
     {
-        if (Down(VK_UP)) state.buttons |= kDpadUp;
-        if (Down(VK_DOWN)) state.buttons |= kDpadDown;
-        if (Down(VK_LEFT)) state.buttons |= kDpadLeft;
-        if (Down(VK_RIGHT)) state.buttons |= kDpadRight;
+        if (Down(HostKey::Up)) state.buttons |= kDpadUp;
+        if (Down(HostKey::Down)) state.buttons |= kDpadDown;
+        if (Down(HostKey::Left)) state.buttons |= kDpadLeft;
+        if (Down(HostKey::Right)) state.buttons |= kDpadRight;
     }
     else
     {
-        const bool left = Down(VK_LEFT);
-        const bool right = Down(VK_RIGHT);
-        const bool down = Down(VK_DOWN);
-        const bool up = Down(VK_UP);
+        const bool left = Down(HostKey::Left);
+        const bool right = Down(HostKey::Right);
+        const bool down = Down(HostKey::Down);
+        const bool up = Down(HostKey::Up);
         mojorecomp::input::MergeDigitalAxis(state.thumbRX, left, right);
         mojorecomp::input::MergeDigitalAxis(state.thumbRY, down, up);
     }
 
-    const bool moveLeft = Down('A');
-    const bool moveRight = Down('D');
-    const bool moveDown = Down('S');
-    const bool moveUp = Down('W');
+    const bool moveLeft = Down(HostKey::A);
+    const bool moveRight = Down(HostKey::D);
+    const bool moveDown = Down(HostKey::S);
+    const bool moveUp = Down(HostKey::W);
     mojorecomp::input::MergeDigitalAxis(state.thumbLX, moveLeft, moveRight);
     mojorecomp::input::MergeDigitalAxis(state.thumbLY, moveDown, moveUp);
-    if (Down('Z')) state.leftTrigger = 0xFF;
-    if (Down('C')) state.rightTrigger = 0xFF;
+    if (Down(HostKey::Z)) state.leftTrigger = 0xFF;
+    if (Down(HostKey::C)) state.rightTrigger = 0xFF;
 }
 
 void MergeDiagnosticAutopilot(HostInputState& state)
@@ -840,6 +861,21 @@ void MergeDiagnosticCommandFile(HostInputState& state)
 
 } // namespace
 
+void HostInput_Initialize()
+{
+#if defined(__linux__) && defined(MOJORECOMP_HAS_SDL3)
+    bool expected = false;
+    if (!g_sdlGamepadInitAttempted.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel))
+        return;
+
+    const bool initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    g_sdlGamepadInitialized.store(initialized, std::memory_order_release);
+    if (!initialized)
+        std::fprintf(stderr, "[input] SDL3 gamepad init failed: %s\n", SDL_GetError());
+#endif
+}
+
 void HostInput_Poll(uint32_t playerIndex, HostInputState& state)
 {
     if (playerIndex >= kHostInputPlayerCount)
@@ -918,6 +954,7 @@ void HostInput_SetVibration(uint32_t playerIndex, uint16_t leftMotor,
         return;
     }
 #endif
+#if defined(_WIN32)
     if (selected.backend == ControllerBackend::XInput)
     {
         if (const auto setState = SetXInput())
@@ -926,4 +963,5 @@ void HostInput_SetVibration(uint32_t playerIndex, uint16_t leftMotor,
             setState(selected.id, &vibration);
         }
     }
+#endif
 }

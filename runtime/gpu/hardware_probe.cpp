@@ -1,10 +1,17 @@
 #include "hardware_probe.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <SDL3/SDL_vulkan.h>
+#endif
 
+#if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -62,10 +69,39 @@ const char* PresentModeName(VkPresentModeKHR mode)
     }
 }
 
-template <typename T>
-bool LoadGlobal(HMODULE module, T& target, const char* name)
+using VulkanModule =
+#if defined(_WIN32)
+    HMODULE;
+#else
+    void*;
+#endif
+
+VulkanModule OpenVulkanModule()
 {
+#if defined(_WIN32)
+    return LoadLibraryW(L"vulkan-1.dll");
+#else
+    return dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void CloseVulkanModule(VulkanModule module)
+{
+#if defined(_WIN32)
+    FreeLibrary(module);
+#else
+    dlclose(module);
+#endif
+}
+
+template <typename T>
+bool LoadGlobal(VulkanModule module, T& target, const char* name)
+{
+#if defined(_WIN32)
     target = reinterpret_cast<T>(GetProcAddress(module, name));
+#else
+    target = reinterpret_cast<T>(dlsym(module, name));
+#endif
     return target != nullptr;
 }
 
@@ -81,7 +117,7 @@ bool LoadInstance(PFN_vkGetInstanceProcAddr getInstanceProcAddr, VkInstance inst
 
 int RunHardwareProbeJson()
 {
-    HMODULE vulkan = LoadLibraryW(L"vulkan-1.dll");
+    VulkanModule vulkan = OpenVulkanModule();
     if (!vulkan)
     {
         std::fprintf(stderr, "hardware probe: Vulkan loader not found\n");
@@ -94,27 +130,41 @@ int RunHardwareProbeJson()
         !LoadGlobal(vulkan, createInstance, "vkCreateInstance"))
     {
         std::fprintf(stderr, "hardware probe: Vulkan entry points unavailable\n");
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
     if (!HostWindow_Init(64, 64, true, false))
     {
         std::fprintf(stderr, "hardware probe: could not create hidden native surface window\n");
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
+#if defined(_WIN32)
     const char* extensions[] = {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
     };
+    constexpr uint32_t extensionCount = 2;
+#else
+    uint32_t extensionCount = 0;
+    const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
+    if (!extensions || !extensionCount)
+    {
+        std::fprintf(stderr, "hardware probe: SDL Vulkan extensions unavailable: %s\n",
+                     SDL_GetError());
+        HostWindow_Shutdown();
+        CloseVulkanModule(vulkan);
+        return 1;
+    }
+#endif
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "MojoRecomp Hardware Probe";
     application.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instanceInfo.pApplicationInfo = &application;
-    instanceInfo.enabledExtensionCount = 2;
+    instanceInfo.enabledExtensionCount = extensionCount;
     instanceInfo.ppEnabledExtensionNames = extensions;
 
     VkInstance instance = VK_NULL_HANDLE;
@@ -122,7 +172,7 @@ int RunHardwareProbeJson()
     {
         std::fprintf(stderr, "hardware probe: vkCreateInstance failed\n");
         HostWindow_Shutdown();
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
@@ -134,7 +184,9 @@ int RunHardwareProbeJson()
     PFN_vkGetPhysicalDeviceQueueFamilyProperties getQueueFamilyProperties = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR getSurfaceSupport = nullptr;
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR getPresentModes = nullptr;
+#if defined(_WIN32)
     PFN_vkCreateWin32SurfaceKHR createWin32Surface = nullptr;
+#endif
     PFN_vkDestroySurfaceKHR destroySurface = nullptr;
     const bool loaded =
         LoadInstance(getInstanceProcAddr, instance, destroyInstance, "vkDestroyInstance") &&
@@ -146,27 +198,35 @@ int RunHardwareProbeJson()
         LoadInstance(getInstanceProcAddr, instance, getQueueFamilyProperties, "vkGetPhysicalDeviceQueueFamilyProperties") &&
         LoadInstance(getInstanceProcAddr, instance, getSurfaceSupport, "vkGetPhysicalDeviceSurfaceSupportKHR") &&
         LoadInstance(getInstanceProcAddr, instance, getPresentModes, "vkGetPhysicalDeviceSurfacePresentModesKHR") &&
+#if defined(_WIN32)
         LoadInstance(getInstanceProcAddr, instance, createWin32Surface, "vkCreateWin32SurfaceKHR") &&
+#endif
         LoadInstance(getInstanceProcAddr, instance, destroySurface, "vkDestroySurfaceKHR");
     if (!loaded)
     {
         std::fprintf(stderr, "hardware probe: required Vulkan instance entry points unavailable\n");
         if (destroyInstance) destroyInstance(instance, nullptr);
         HostWindow_Shutdown();
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
+#if defined(_WIN32)
     VkWin32SurfaceCreateInfoKHR surfaceInfo{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     surfaceInfo.hinstance = GetModuleHandleW(nullptr);
     surfaceInfo.hwnd = static_cast<HWND>(HostWindow_NativeHandle());
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (createWin32Surface(instance, &surfaceInfo, nullptr, &surface) != VK_SUCCESS)
+#else
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(HostWindow_NativeHandle()),
+                                  instance, nullptr, &surface))
+#endif
     {
         std::fprintf(stderr, "hardware probe: could not create Vulkan surface\n");
         destroyInstance(instance, nullptr);
         HostWindow_Shutdown();
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
@@ -180,7 +240,7 @@ int RunHardwareProbeJson()
         destroySurface(instance, surface, nullptr);
         destroyInstance(instance, nullptr);
         HostWindow_Shutdown();
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
@@ -272,7 +332,7 @@ int RunHardwareProbeJson()
         destroySurface(instance, surface, nullptr);
         destroyInstance(instance, nullptr);
         HostWindow_Shutdown();
-        FreeLibrary(vulkan);
+        CloseVulkanModule(vulkan);
         return 1;
     }
 
@@ -323,7 +383,7 @@ int RunHardwareProbeJson()
     destroySurface(instance, surface, nullptr);
     destroyInstance(instance, nullptr);
     HostWindow_Shutdown();
-    FreeLibrary(vulkan);
+    CloseVulkanModule(vulkan);
     return 0;
 }
 

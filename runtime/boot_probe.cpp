@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <cstdarg>
 #include <cwchar>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -24,13 +26,16 @@
 
 #include "cpu/timebase.h"
 #include "cpu/guest_thread.h"
+#include "audio/xaudio.h"
 #include "config/runtime_config.h"
 #include "debug_mode.h"
 #include "gpu/hardware_probe.h"
 #include "gpu/pm4.h"
+#include "gpu/renderer_probe.h"
 #include "gpu/vk_presenter.h"
 #include "host/crash_reporter.h"
 #include "host/frame_rate_policy.h"
+#include "host/input.h"
 #include "host/window.h"
 #include "kernel/heap.h"
 #include "kernel/guestcall.h"
@@ -997,21 +1002,76 @@ int main(int argc, char** argv) {
     std::puts("OK: XEX identity, guest memory, headers/imports and translated entry mapping agree.");
 
     if (options.runCpu) {
-        std::puts("CPU gate: entering _xstart; the first missing HLE import will stop the probe.");
-        GuestThreadContext thread(0, stackSize, tlsSlots);
-#if defined(_WIN32)
-        const DWORD mainGuestTid = GetCurrentThreadId();
-        std::fprintf(stderr, "[cpu] main guest host tid=%lu\n",
-                     static_cast<unsigned long>(mainGuestTid));
-        StartGuestThreadTimeProfile(mainGuestTid);
+#if defined(__linux__)
+        mojorecomp::audio::InitializeHostAudio();
+        HostInput_Initialize();
+        RendererProbe_Init();
 #endif
-        try {
-            entry(thread.ppc, g_guestMemory.base);
-            std::printf("CPU gate: entry returned unexpectedly with r3=0x%08X\n", thread.ppc.r3.u32);
-        } catch (const MojoRecompUnimplementedImport& missing) {
-            std::printf("CPU gate reached unimplemented import: %s (guest lr=0x%08X)\n",
-                        missing.name, missing.lr);
+        std::puts("CPU gate: entering _xstart; the first missing HLE import will stop the probe.");
+        auto runGuestCpu = [&] {
+            GuestThreadContext thread(0, stackSize, tlsSlots);
+#if defined(_WIN32)
+            const DWORD mainGuestTid = GetCurrentThreadId();
+            std::fprintf(stderr, "[cpu] main guest host tid=%lu\n",
+                         static_cast<unsigned long>(mainGuestTid));
+            StartGuestThreadTimeProfile(mainGuestTid);
+#endif
+            try {
+                entry(thread.ppc, g_guestMemory.base);
+                std::printf("CPU gate: entry returned unexpectedly with r3=0x%08X\n",
+                            thread.ppc.r3.u32);
+            } catch (const MojoRecompUnimplementedImport& missing) {
+                std::printf("CPU gate reached unimplemented import: %s (guest lr=0x%08X)\n",
+                            missing.name, missing.lr);
+            }
+        };
+
+#if defined(__linux__)
+        if (HostWindow_Alive())
+        {
+            std::atomic<bool> cpuFinished{false};
+            std::exception_ptr cpuFailure;
+            std::thread cpuThread([&] {
+                try
+                {
+                    runGuestCpu();
+                }
+                catch (...)
+                {
+                    cpuFailure = std::current_exception();
+                }
+                cpuFinished.store(true, std::memory_order_release);
+            });
+
+            while (!cpuFinished.load(std::memory_order_acquire))
+            {
+                HostWindow_Pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+            HostWindow_Pump();
+            cpuThread.join();
+            if (cpuFailure)
+            {
+                try
+                {
+                    std::rethrow_exception(cpuFailure);
+                }
+                catch (const std::exception& error)
+                {
+                    std::fprintf(stderr, "CPU gate failed: %s\n", error.what());
+                }
+                catch (...)
+                {
+                    std::fprintf(stderr, "CPU gate failed with an unknown host exception.\n");
+                }
+                return 1;
+            }
         }
+        else
+            runGuestCpu();
+#else
+        runGuestCpu();
+#endif
     }
 #if defined(_WIN32)
     if (runtimeInstanceMutex)

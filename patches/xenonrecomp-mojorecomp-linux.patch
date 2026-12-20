@@ -1,0 +1,15 @@
+diff --git a/XenonUtils/xbox.h b/XenonUtils/xbox.h
+--- a/XenonUtils/xbox.h
++++ b/XenonUtils/xbox.h
+@@ -250 +250 @@
+-        };
++        } Status;
+@@ -256 +256 @@
+-        };
++        } InternalFields;
+diff --git a/XenonUtils/xdbf.h b/XenonUtils/xdbf.h
+--- a/XenonUtils/xdbf.h
++++ b/XenonUtils/xdbf.h
+@@ -135 +135 @@
+-    };
++    } Parts;

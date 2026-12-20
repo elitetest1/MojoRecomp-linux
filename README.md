@@ -1,7 +1,7 @@
 <div align="center">
   <img src="launcher/public/art/mojorecomp.png" width="190" alt="MojoRecomp logo">
   <h1>MojoRecomp</h1>
-  <p>Native Windows ports of the Crash Bandicoot Titans games.</p>
+  <p>Native PC ports of the Crash Bandicoot Titans games.</p>
   <p>
     <a href="https://github.com/OAleex/MojoRecomp/releases/latest/download/MojoRecomp-Launcher-1.1.0-windows-x64.exe"><img src="https://img.shields.io/badge/Download-Launcher-2563eb?style=for-the-badge&logo=windows11&logoColor=white" alt="Download MojoRecomp Launcher"></a>
     <a href="https://github.com/OAleex/MojoRecomp/releases"><img src="https://img.shields.io/github/downloads/OAleex/MojoRecomp/total?style=for-the-badge&logo=github&label=Release%20downloads" alt="GitHub release downloads"></a>
@@ -15,7 +15,7 @@
 
 ## About
 
-MojoRecomp is an unofficial native Windows PC port project for the Crash Bandicoot Titans games. It recompiles the Xbox 360 game code to run through its own PC runtime; it is not an Xbox 360 emulator.
+MojoRecomp is an unofficial native PC port project for the Crash Bandicoot Titans games. It recompiles the Xbox 360 game code to run through its own PC runtime; it is not an Xbox 360 emulator. Windows remains the release platform. A Linux runtime port is in development.
 
 | Component | Version | Status |
 | --- | --- | --- |
@@ -40,9 +40,46 @@ The launcher/runtime include their required application libraries. You do not ne
 | Windows 10/11 x64 | ✅ Supported | Official release target |
 | Windows on ARM64 | ❌ Not available | No native ARM64 build |
 | Windows 32-bit | ❌ Unsupported | A 64-bit host is required |
-| Linux | ❌ Not available | Launcher and runtime are not ported |
+| Linux x86-64 | 🛠️ Experimental | The native COT runtime has been manually verified in gameplay; no packaged Linux release or launcher is available |
 
-No other platform ports are currently announced.
+No macOS or console ports are currently announced.
+
+### Linux runtime development
+
+The experimental Linux path builds the native runtime, XenonRecomp toolchain, and pinned XMA decoder from source. It stages the pinned Linux DXC and DXIL shared libraries beside the runtime for in-process shader compilation. It requires Linux x86-64, Clang and `clang++` for the runtime, C and C++ compilers, CMake, Ninja, Python 3, Git, Perl, ripgrep, rsync, FreeType development headers, and the Linux development dependencies needed by SDL3. Running the rendered runtime also requires an X11 or Wayland session and a Vulkan 1.3 loader and driver. Local COT gameplay has been manually verified; broader hardware and audio compatibility still need validation. A packaged Linux release and launcher are not available yet.
+
+Linux controller input uses SDL3's gamepad mappings, including a DualShock 3 mapping. A PlayStation 3 controller has been manually verified in gameplay; compatibility across other controllers, adapters, and Bluetooth setups still needs validation.
+
+Install the listed Linux development dependencies and initialize the recursive source submodules. Then run the entry point with the extracted game directory:
+
+```sh
+git submodule update --init --recursive
+tools/run-linux.sh "/path/to/Crash Of The Titans"
+```
+
+The first run prepares the recompiler and XMA decoder if needed, recompiles `default.xex` when needed, builds the runtime, and launches the game. Later runs reuse the generated toolchain and rebuild changed runtime sources incrementally. The game directory must contain both `default.xex` and the extracted game files. The argument can be omitted to use the ignored `game/` directory under the repository. Generated PPC files remain local under the ignored `ppc/` directory.
+
+For manual development, the recompiler accepts an XEX from another location without editing the maintained config: `python3 tools/recompile.py --xex "/path/to/default.xex"`.
+
+You can compile and run independent Linux unit tests before providing a game XEX:
+
+```sh
+cmake -S runtime -B thirdparty/build/Linux/MojoRecompTests -G Ninja -DCMAKE_BUILD_TYPE=Release -DMOJORECOMP_TESTS_ONLY=ON
+cmake --build thirdparty/build/Linux/MojoRecompTests --parallel
+ctest --test-dir thirdparty/build/Linux/MojoRecompTests --output-on-failure
+```
+
+After building the runtime, run the host probes and inspect the game image with:
+
+```sh
+thirdparty/build/Linux/MojoRecompRuntime/cot-runtime --version
+thirdparty/build/Linux/MojoRecompRuntime/cot-runtime --probe-hardware --json
+thirdparty/build/Linux/MojoRecompRuntime/cot-runtime --probe-renderer --json
+thirdparty/build/Linux/MojoRecompRuntime/cot-runtime --game-root "$PWD/game"
+MOJORECOMP_VULKAN_PRESENT=1 thirdparty/build/Linux/MojoRecompRuntime/cot-runtime --cpu --game-root "$PWD/game"
+```
+
+The game-root directory must contain `default.xex` and the extracted game files for a gameplay run. An XEX by itself is enough for recompilation and the boot identity probe, but not for representative gameplay. The renderer probe needs an SDL video backend and Vulkan 1.3; X11 or Wayland provide visible windows, while SDL's offscreen driver can validate Vulkan without showing gameplay.
 
 ## Quick start
 

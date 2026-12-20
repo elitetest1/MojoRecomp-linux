@@ -3,7 +3,8 @@ MojoRecomp libmspack LZX Build Recipe
 
 MojoRecomp uses the LZX decompressor from libmspack commit
 305907723a4e7ab2018e58040059ffb5e77db837. This CMake project builds that
-source as the replaceable `mojorecomp-lzx.dll` used by the runtime.
+source as the runtime's replaceable `mojorecomp-lzx` shared library. The output
+extension follows the host platform (`.dll` on Windows, `.so` on Linux).
 
 Example Windows x64 build:
 
@@ -11,6 +12,13 @@ Example Windows x64 build:
       -DCMAKE_BUILD_TYPE=Release ^
       -DLIBMSPACK_ROOT=<path-to-libmspack-source>
     cmake --build build
+
+Example Linux x86-64 build from the repository root:
+
+    cmake -S tools/libmspack-lzx -B thirdparty/build/Linux/libmspack-lzx -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DLIBMSPACK_ROOT="$PWD/thirdparty/work/XenonRecomp/thirdparty/libmspack"
+    cmake --build thirdparty/build/Linux/libmspack-lzx --parallel
 
 libmspack is licensed under LGPL-2.1. The distributed source archive contains
 the exact pinned source, this build recipe, and the applicable license text.

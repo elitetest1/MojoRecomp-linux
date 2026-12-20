@@ -132,14 +132,16 @@ if(BUILD_TESTING)
         gpu/guest_memory_snapshot.cpp)
     add_test(NAME GpuExecutor COMMAND MojoRecompGpuExecutorTest)
     set_tests_properties(GpuExecutor PROPERTIES TIMEOUT 10 LABELS "gpu;performance")
-    add_executable(MojoRecompGuestMemorySnapshotTest
-        tests/guest_memory_snapshot_test.cpp
-        gpu/guest_memory_snapshot.cpp)
-    if(WIN32)
-        target_link_libraries(MojoRecompGuestMemorySnapshotTest PRIVATE onecore)
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(MojoRecompGuestMemorySnapshotTest
+            tests/guest_memory_snapshot_test.cpp
+            gpu/guest_memory_snapshot.cpp)
+        if(WIN32)
+            target_link_libraries(MojoRecompGuestMemorySnapshotTest PRIVATE onecore)
+        endif()
+        add_test(NAME GuestMemorySnapshot COMMAND MojoRecompGuestMemorySnapshotTest)
+        set_tests_properties(GuestMemorySnapshot PROPERTIES TIMEOUT 10 LABELS "gpu;memory")
     endif()
-    add_test(NAME GuestMemorySnapshot COMMAND MojoRecompGuestMemorySnapshotTest)
-    set_tests_properties(GuestMemorySnapshot PROPERTIES TIMEOUT 10 LABELS "gpu;memory")
     add_executable(MojoRecompShaderMetadataTest
         tests/shader_metadata_test.cpp
         gpu/shader_metadata.cpp)
@@ -151,9 +153,11 @@ if(BUILD_TESTING)
     add_test(NAME DebugOverlay COMMAND MojoRecompDebugOverlayTest)
     add_executable(MojoRecompInputMergeTest tests/input_merge_test.cpp)
     add_test(NAME InputMerge COMMAND MojoRecompInputMergeTest)
-    add_executable(MojoRecompPm4ExtentProbe tests/pm4_extent_probe.cpp gpu/pm4.cpp)
-    add_test(NAME Pm4ExtentProbe COMMAND MojoRecompPm4ExtentProbe)
-    set_tests_properties(Pm4ExtentProbe PROPERTIES TIMEOUT 10 LABELS "gpu")
+    if(WIN32)
+        add_executable(MojoRecompPm4ExtentProbe tests/pm4_extent_probe.cpp gpu/pm4.cpp)
+        add_test(NAME Pm4ExtentProbe COMMAND MojoRecompPm4ExtentProbe)
+        set_tests_properties(Pm4ExtentProbe PROPERTIES TIMEOUT 10 LABELS "gpu")
+    endif()
     add_executable(MojoRecompVfsProbe tests/vfs_probe.cpp kernel/vfs.cpp kernel/klog.cpp)
     add_test(NAME VfsProbe COMMAND MojoRecompVfsProbe)
     set_tests_properties(VfsProbe PROPERTIES TIMEOUT 10 LABELS "kernel")
@@ -179,9 +183,36 @@ if(BUILD_TESTING)
     set_tests_properties(RcfDiagnostics PROPERTIES TIMEOUT 10 LABELS "kernel;diagnostics")
 endif()
 
+option(MOJORECOMP_TESTS_ONLY
+    "Configure independent Linux runtime tests without a translated guest image"
+    OFF)
+if(MOJORECOMP_TESTS_ONLY)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "MOJORECOMP_TESTS_ONLY is currently supported on Linux only")
+    endif()
+    if(NOT BUILD_TESTING)
+        message(FATAL_ERROR "MOJORECOMP_TESTS_ONLY requires BUILD_TESTING=ON")
+    endif()
+    message(STATUS
+        "Configuring independent Linux tests only; the game runtime requires generated PPC files")
+    return()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR
+        "The Linux runtime requires clang++ for the pinned XenosRecomp source. "
+        "Configure with -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++.")
+endif()
+
 set(MOJORECOMP_VULKAN_HEADERS "${MOJORECOMP_ROOT}/thirdparty/Vulkan-Headers/include")
 set(MOJORECOMP_SDL3_SOURCE "${MOJORECOMP_ROOT}/thirdparty/SDL")
 set(MOJORECOMP_SDL3_BUILD "${MOJORECOMP_ROOT}/thirdparty/build/SDL")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   NOT EXISTS "${MOJORECOMP_VULKAN_HEADERS}/vulkan/vulkan.h")
+    find_package(Vulkan REQUIRED)
+    set(MOJORECOMP_VULKAN_HEADERS "${Vulkan_INCLUDE_DIRS}")
+endif()
 set(PPC_DIR "${MOJORECOMP_ROOT}/ppc" CACHE PATH "XenonRecomp output directory")
 set(XENON_ROOT "${MOJORECOMP_ROOT}/thirdparty/work/XenonRecomp" CACHE PATH
     "MojoRecomp-patched XenonRecomp work tree")
@@ -199,24 +230,79 @@ if(WIN32 AND
         kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid
         advapi32 setupapi shell32 hid dinput8)
     set(MOJORECOMP_HAS_SDL3 ON)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        message(FATAL_ERROR "The Linux runtime currently requires an x86-64 host")
+    endif()
+    if(EXISTS "${MOJORECOMP_SDL3_SOURCE}/CMakeLists.txt")
+        set(SDL_SHARED OFF)
+        set(SDL_STATIC ON)
+        set(SDL_VIDEO_VULKAN ON)
+        set(SDL_X11_XTEST OFF)
+        add_subdirectory("${MOJORECOMP_SDL3_SOURCE}"
+            "${CMAKE_CURRENT_BINARY_DIR}/thirdparty-sdl" EXCLUDE_FROM_ALL)
+        if(TARGET SDL3-static)
+            target_include_directories(SDL3-static PRIVATE "${MOJORECOMP_VULKAN_HEADERS}")
+        endif()
+    else()
+        find_package(SDL3 CONFIG REQUIRED)
+    endif()
+    find_package(Freetype REQUIRED)
+    find_package(Threads REQUIRED)
+    if(EXISTS "${XENON_ROOT}/thirdparty/fmt/CMakeLists.txt" AND
+       EXISTS "${XENON_ROOT}/thirdparty/xxHash/cmake_unofficial/CMakeLists.txt")
+        set(FMT_DOC OFF)
+        set(FMT_INSTALL OFF)
+        set(FMT_TEST OFF)
+        add_subdirectory("${XENON_ROOT}/thirdparty/fmt"
+            "${CMAKE_CURRENT_BINARY_DIR}/thirdparty-fmt" EXCLUDE_FROM_ALL)
+        set(XXHASH_BUILD_XXHSUM OFF)
+        set(XXHASH_BUNDLED_MODE ON)
+        add_subdirectory("${XENON_ROOT}/thirdparty/xxHash/cmake_unofficial"
+            "${CMAKE_CURRENT_BINARY_DIR}/thirdparty-xxhash" EXCLUDE_FROM_ALL)
+        set(XENON_FMT fmt::fmt)
+        set(XENON_XXHASH xxHash::xxhash)
+        set(MOJORECOMP_XXHASH_INCLUDE_DIR "${XENON_ROOT}/thirdparty/xxHash")
+    else()
+        find_package(fmt CONFIG REQUIRED)
+        find_path(MOJORECOMP_XXHASH_INCLUDE_DIR xxhash.h REQUIRED)
+        find_library(MOJORECOMP_XXHASH_LIBRARY NAMES xxhash REQUIRED)
+        set(XENON_FMT fmt::fmt)
+        set(XENON_XXHASH "${MOJORECOMP_XXHASH_LIBRARY}")
+    endif()
+    set(MOJORECOMP_HAS_SDL3 ON)
 endif()
 
 set(XENON_BUILD "${MOJORECOMP_ROOT}/thirdparty/build/XenonRecomp")
-set(XENON_FMT "${XENON_BUILD}/thirdparty/fmt/fmt.lib")
-set(XENON_XXHASH "${XENON_BUILD}/thirdparty/xxHash/cmake_unofficial/xxhash.lib")
-set(CLANG_BUILTINS
-    "${MOJORECOMP_ROOT}/thirdparty/llvm22/lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib")
+if(WIN32)
+    set(XENON_FMT "${XENON_BUILD}/thirdparty/fmt/fmt.lib")
+    set(XENON_XXHASH "${XENON_BUILD}/thirdparty/xxHash/cmake_unofficial/xxhash.lib")
+    set(CLANG_BUILTINS
+        "${MOJORECOMP_ROOT}/thirdparty/llvm22/lib/clang/22/lib/windows/clang_rt.builtins-x86_64.lib")
+else()
+    if(NOT XENON_FMT)
+        set(XENON_FMT fmt::fmt)
+    endif()
+    if(NOT XENON_XXHASH)
+        set(XENON_XXHASH "${MOJORECOMP_XXHASH_LIBRARY}")
+    endif()
+    set(CLANG_BUILTINS "")
+endif()
 
 set(MOJORECOMP_FFMPEG_ROOT "" CACHE PATH "Optional FFmpeg source/include root for XMA2 decoding")
-set(MOJORECOMP_FFMPEG_LIBDIR "" CACHE PATH "Optional directory containing libavcodec.lib and mojorecomp-ffmpeg.dll")
+set(MOJORECOMP_FFMPEG_LIBDIR "" CACHE PATH "Optional directory containing the pinned FFmpeg runtime library")
 
-# The previous ReXGlue bring-up proved this FFmpeg/XMA implementation. setup.bat
-# now rebuilds the same narrow source set from the pinned public FFmpeg fork/commit
-# through tools/ffmpeg-rexglue, removing the old opaque archived-library dependency.
+# The previous ReXGlue bring-up proved this FFmpeg/XMA implementation. Platform
+# setup scripts rebuild the same narrow source set from the pinned public FFmpeg
+# fork/commit through tools/ffmpeg-rexglue, removing the archived-library dependency.
 set(MOJORECOMP_REXGLUE_FFMPEG_ROOT
     "${MOJORECOMP_ROOT}/thirdparty/FFmpeg")
 set(MOJORECOMP_REXGLUE_FFMPEG_LIBDIR
     "${MOJORECOMP_ROOT}/thirdparty/build/FFmpeg")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(MOJORECOMP_REXGLUE_FFMPEG_LIBDIR
+        "${MOJORECOMP_ROOT}/thirdparty/build/Linux/FFmpeg")
+endif()
 if(NOT MOJORECOMP_FFMPEG_ROOT AND
    EXISTS "${MOJORECOMP_REXGLUE_FFMPEG_ROOT}/libavcodec/avcodec.h")
     set(MOJORECOMP_FFMPEG_ROOT "${MOJORECOMP_REXGLUE_FFMPEG_ROOT}")
@@ -226,13 +312,28 @@ if(NOT MOJORECOMP_FFMPEG_LIBDIR AND
    EXISTS "${MOJORECOMP_REXGLUE_FFMPEG_LIBDIR}/mojorecomp-ffmpeg.dll")
     set(MOJORECOMP_FFMPEG_LIBDIR "${MOJORECOMP_REXGLUE_FFMPEG_LIBDIR}")
 endif()
+if(NOT MOJORECOMP_FFMPEG_LIBDIR AND
+   EXISTS "${MOJORECOMP_REXGLUE_FFMPEG_LIBDIR}/libmojorecomp-ffmpeg.so")
+    set(MOJORECOMP_FFMPEG_LIBDIR "${MOJORECOMP_REXGLUE_FFMPEG_LIBDIR}")
+endif()
 
 set(MOJORECOMP_HAS_FFMPEG OFF)
-if(MOJORECOMP_FFMPEG_ROOT AND MOJORECOMP_FFMPEG_LIBDIR AND
-   EXISTS "${MOJORECOMP_FFMPEG_ROOT}/libavcodec/avcodec.h" AND
-   EXISTS "${MOJORECOMP_FFMPEG_LIBDIR}/libavcodec.lib" AND
-   EXISTS "${MOJORECOMP_FFMPEG_LIBDIR}/mojorecomp-ffmpeg.dll")
+if(WIN32)
+    if(MOJORECOMP_FFMPEG_ROOT AND MOJORECOMP_FFMPEG_LIBDIR AND
+       EXISTS "${MOJORECOMP_FFMPEG_ROOT}/libavcodec/avcodec.h" AND
+       EXISTS "${MOJORECOMP_FFMPEG_LIBDIR}/libavcodec.lib" AND
+       EXISTS "${MOJORECOMP_FFMPEG_LIBDIR}/mojorecomp-ffmpeg.dll")
+        set(MOJORECOMP_HAS_FFMPEG ON)
+    endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       MOJORECOMP_FFMPEG_ROOT AND MOJORECOMP_FFMPEG_LIBDIR AND
+       EXISTS "${MOJORECOMP_FFMPEG_ROOT}/config_linux_x86_64.h" AND
+       EXISTS "${MOJORECOMP_FFMPEG_ROOT}/libavcodec/avcodec.h" AND
+       EXISTS "${MOJORECOMP_FFMPEG_LIBDIR}/libmojorecomp-ffmpeg.so")
     set(MOJORECOMP_HAS_FFMPEG ON)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(WARNING
+        "Pinned FFmpeg XMA decoder is not built. Run tools/setup-linux.sh to enable game audio.")
 endif()
 
 # The runtime only needs XenonUtils' MIT-licensed image/XEX loader. Build that
@@ -261,11 +362,21 @@ target_include_directories(mojorecomp_xex_image
         "${MOJORECOMP_LIBMSPACK_ROOT}"
         "${XENON_ROOT}/thirdparty/tiny-AES-c"
         "${XENON_ROOT}/thirdparty/TinySHA1")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_include_directories(mojorecomp_xex_image PRIVATE
+        "${MOJORECOMP_XXHASH_INCLUDE_DIR}")
+    target_link_libraries(mojorecomp_xex_image PRIVATE "${XENON_FMT}")
+endif()
 target_link_libraries(mojorecomp_xex_image PUBLIC mojorecomp_lzx)
 
 if(NOT EXISTS "${PPC_DIR}/ppc_func_mapping.cpp")
-    message(FATAL_ERROR
-        "No XenonRecomp image in ${PPC_DIR}. Run tools/recompile.bat first.")
+    if(WIN32)
+        set(MOJORECOMP_RECOMPILE_HINT "Run tools/recompile.bat first.")
+    else()
+        set(MOJORECOMP_RECOMPILE_HINT
+            "Run python3 tools/recompile.py after configuring the local game input.")
+    endif()
+    message(FATAL_ERROR "No XenonRecomp image in ${PPC_DIR}. ${MOJORECOMP_RECOMPILE_HINT}")
 endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -360,6 +471,11 @@ else()
 endif()
 mojorecomp_enable_lto(mojorecomp_shader_xlate)
 target_compile_definitions(mojorecomp_shader_xlate PRIVATE MOJORECOMP_XENOS_BOOL_EXEC)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Clang on Linux does not accept the Microsoft __declspec(uuid) syntax used
+    # by DXC's WinAdapter. Use the UUID emulation path provided by that adapter.
+    target_compile_definitions(mojorecomp_shader_xlate PRIVATE __EMULATE_UUID=1)
+endif()
 target_include_directories(mojorecomp_shader_xlate PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${XENOS_ROOT}/XenosRecomp"
@@ -380,6 +496,16 @@ else()
     set_source_files_properties("${XENOS_ROOT}/XenosRecomp/shader_recompiler.cpp"
         PROPERTIES COMPILE_OPTIONS
         "-include;${CMAKE_CURRENT_SOURCE_DIR}/gpu/xenos_pch.h;-Wno-switch;-Wno-unused-variable;-Wno-null-arithmetic")
+endif()
+
+if(WIN32)
+    set(MOJORECOMP_GUEST_FIBER_SOURCE cpu/guest_fiber.cpp)
+    set(MOJORECOMP_HOST_WINDOW_SOURCE host/window.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(MOJORECOMP_GUEST_FIBER_SOURCE cpu/guest_fiber_posix.cpp)
+    set(MOJORECOMP_HOST_WINDOW_SOURCE host/window_sdl.cpp)
+else()
+    message(FATAL_ERROR "MojoRecomp runtime currently supports Windows and Linux hosts")
 endif()
 
 set(MOJORECOMP_KERNEL_SOURCES
@@ -408,14 +534,14 @@ set(MOJORECOMP_KERNEL_SOURCES
     host/stutter_profiler.cpp
     host/timing.cpp
     host/system_font_atlas.cpp
-    host/window.cpp
+    ${MOJORECOMP_HOST_WINDOW_SOURCE}
     audio/xaudio.cpp
     audio/xma_decoder.cpp
     subtitles/dialogue_catalog.cpp
     subtitles/subtitle_runtime.cpp
     cpu/timebase.cpp
     cpu/guest_thread.cpp
-    cpu/guest_fiber.cpp
+    ${MOJORECOMP_GUEST_FIBER_SOURCE}
     runtime_state.cpp
     title_resources.cpp
     title_hooks.cpp)
@@ -520,26 +646,44 @@ if(BUILD_TESTING AND WIN32)
     set_tests_properties(ConditionalExecNotGpuProbe PROPERTIES TIMEOUT 45 LABELS "gpu")
 endif()
 
-add_executable(MojoRecompSmoke
-    smoke_main.cpp
-    host/crash_reporter_stub.cpp
-    ${MOJORECOMP_KERNEL_SOURCES}
-    generated_import_stubs.cpp)
-mojorecomp_enable_lto(MojoRecompSmoke)
-target_include_directories(MojoRecompSmoke PRIVATE
+if(WIN32)
+    add_executable(MojoRecompSmoke
+        smoke_main.cpp
+        host/crash_reporter_stub.cpp
+        ${MOJORECOMP_KERNEL_SOURCES}
+        generated_import_stubs.cpp)
+    set(MOJORECOMP_HOST_RUNTIME_TARGET MojoRecompSmoke)
+else()
+    add_executable(MojoRecompLinuxRuntime
+        boot_probe.cpp
+        host/crash_reporter_stub.cpp
+        tests/fiber_probe.cpp
+        tests/event_probe.cpp
+        ${MOJORECOMP_KERNEL_SOURCES}
+        generated_import_stubs.cpp)
+    set(MOJORECOMP_HOST_RUNTIME_TARGET MojoRecompLinuxRuntime)
+    set_target_properties(MojoRecompLinuxRuntime PROPERTIES
+        OUTPUT_NAME "cot-runtime"
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN")
+endif()
+
+mojorecomp_enable_lto(${MOJORECOMP_HOST_RUNTIME_TARGET})
+target_include_directories(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
     "${PPC_DIR}"
     "${MOJORECOMP_VULKAN_HEADERS}"
     "${MOJORECOMP_TOMLPLUSPLUS_ROOT}"
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
     "${XENON_ROOT}/XenonUtils"
     "${XENON_ROOT}/thirdparty/simde")
-target_link_libraries(MojoRecompSmoke PRIVATE mojorecomp_ppc mojorecomp_shader_xlate)
+target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+    mojorecomp_ppc mojorecomp_shader_xlate)
 if(WIN32)
     # memory.cpp uses the Windows 10 virtual-memory APIs exported through
     # onecore.lib. SDL3-static was built against the dynamic UCRT, while this
     # project deliberately compiles with /MT for the pinned Xenon libraries;
     # use the same import-UCRT bridge already proven by MojoRecompBootProbe.
-    target_link_libraries(MojoRecompSmoke PRIVATE
+    target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
         onecore
         gdi32
         ws2_32
@@ -547,25 +691,83 @@ if(WIN32)
         ucrt
         oldnames
         legacy_stdio_definitions)
-    target_link_options(MojoRecompSmoke PRIVATE "/NODEFAULTLIB:libucrt")
-    if(MOJORECOMP_HAS_SDL3)
-        target_link_libraries(MojoRecompSmoke PRIVATE mojorecomp_sdl3)
-        target_compile_definitions(MojoRecompSmoke PRIVATE MOJORECOMP_HAS_SDL3=1)
+    target_link_options(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE "/NODEFAULTLIB:libucrt")
+else()
+    target_include_directories(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+        "${MOJORECOMP_XXHASH_INCLUDE_DIR}"
+        "${XENON_ROOT}/thirdparty/fmt/include")
+    target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+        mojorecomp_xex_image
+        "${XENON_FMT}"
+        "${XENON_XXHASH}"
+        SDL3::SDL3
+        Freetype::Freetype
+        Threads::Threads
+        ${CMAKE_DL_LIBS})
+    if(MOJORECOMP_HAS_FFMPEG)
+        target_include_directories(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+            "${MOJORECOMP_FFMPEG_ROOT}")
+        target_compile_definitions(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+            MOJORECOMP_HAS_FFMPEG=1)
+        set(MOJORECOMP_FFMPEG_LIBRARY
+            "${MOJORECOMP_FFMPEG_LIBDIR}/libmojorecomp-ffmpeg.so")
+        target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+            "${MOJORECOMP_FFMPEG_LIBRARY}")
+        add_custom_command(TARGET ${MOJORECOMP_HOST_RUNTIME_TARGET} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${MOJORECOMP_FFMPEG_LIBRARY}"
+                "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/libmojorecomp-ffmpeg.so"
+            VERBATIM)
     endif()
+    add_custom_command(TARGET ${MOJORECOMP_HOST_RUNTIME_TARGET} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:${XENON_FMT}>"
+            "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/$<TARGET_SONAME_FILE_NAME:${XENON_FMT}>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:mojorecomp_lzx>"
+            "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/$<TARGET_FILE_NAME:mojorecomp_lzx>"
+        VERBATIM)
+    set(MOJORECOMP_DXC_LIBRARY
+        "${XENOS_ROOT}/thirdparty/dxc-bin/lib/x64/libdxcompiler.so")
+    if(NOT EXISTS "${MOJORECOMP_DXC_LIBRARY}")
+        message(FATAL_ERROR "Pinned Linux DXC shared library is missing: ${MOJORECOMP_DXC_LIBRARY}")
+    endif()
+    set(MOJORECOMP_DXIL_LIBRARY
+        "${XENOS_ROOT}/thirdparty/dxc-bin/lib/x64/libdxil.so")
+    if(NOT EXISTS "${MOJORECOMP_DXIL_LIBRARY}")
+        message(FATAL_ERROR "Pinned Linux DXIL shared library is missing: ${MOJORECOMP_DXIL_LIBRARY}")
+    endif()
+    add_custom_command(TARGET ${MOJORECOMP_HOST_RUNTIME_TARGET} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/lib"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${MOJORECOMP_DXC_LIBRARY}"
+            "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/lib/libdxcompiler.so"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${MOJORECOMP_DXIL_LIBRARY}"
+            "$<TARGET_FILE_DIR:${MOJORECOMP_HOST_RUNTIME_TARGET}>/lib/libdxil.so"
+        VERBATIM)
+endif()
+if(MOJORECOMP_HAS_SDL3)
+    if(WIN32)
+        target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE mojorecomp_sdl3)
+    endif()
+    target_compile_definitions(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE MOJORECOMP_HAS_SDL3=1)
 endif()
 
 get_target_property(MOJORECOMP_PPC_TARGET_TYPE mojorecomp_ppc TYPE)
 if(MOJORECOMP_PPC_TARGET_TYPE STREQUAL "STATIC_LIBRARY")
     if(MSVC)
-        target_link_options(MojoRecompSmoke PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:mojorecomp_ppc>")
+        target_link_options(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
+            "/WHOLEARCHIVE:$<TARGET_FILE:mojorecomp_ppc>")
     else()
-        target_link_options(MojoRecompSmoke PRIVATE
+        target_link_options(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE
             "-Wl,--whole-archive" "$<TARGET_FILE:mojorecomp_ppc>" "-Wl,--no-whole-archive")
     endif()
 endif()
 
 if(WIN32 AND EXISTS "${CLANG_BUILTINS}")
-    target_link_libraries(MojoRecompSmoke PRIVATE "${CLANG_BUILTINS}")
+    target_link_libraries(${MOJORECOMP_HOST_RUNTIME_TARGET} PRIVATE "${CLANG_BUILTINS}")
 endif()
 
 if(WIN32)
@@ -654,4 +856,11 @@ if(WIN32)
         add_test(NAME EventProbe COMMAND MojoRecompBootProbe --event-test)
         set_tests_properties(EventProbe PROPERTIES TIMEOUT 15 LABELS "kernel")
     endif()
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME FiberProbe COMMAND MojoRecompLinuxRuntime --fiber-test)
+    set_tests_properties(FiberProbe PROPERTIES TIMEOUT 15 LABELS "cpu;fiber")
+    add_test(NAME EventProbe COMMAND MojoRecompLinuxRuntime --event-test)
+    set_tests_properties(EventProbe PROPERTIES TIMEOUT 15 LABELS "kernel")
 endif()

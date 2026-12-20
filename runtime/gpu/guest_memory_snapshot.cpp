@@ -14,6 +14,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__linux__)
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace mojorecomp::gpu {
@@ -75,7 +80,7 @@ std::atomic<uint64_t> g_nextIdentity{1};
 PVOID g_vectoredHandler = nullptr;
 
 bool SetAliasPageProtection(uintptr_t base, size_t firstPage, size_t lastPage,
-                            DWORD protection) noexcept
+                            bool writable) noexcept
 {
     const SIZE_T span = SIZE_T(lastPage - firstPage + 1u) * kPageBytes;
     bool ok = true;
@@ -84,9 +89,131 @@ bool SetAliasPageProtection(uintptr_t base, size_t firstPage, size_t lastPage,
         DWORD oldProtection = 0;
         void* host = reinterpret_cast<void*>(
             base + view + (uintptr_t(firstPage) << kPageShift));
-        ok = VirtualProtect(host, span, protection, &oldProtection) != FALSE && ok;
+        ok = VirtualProtect(host, span,
+                            writable ? PAGE_READWRITE : PAGE_READONLY,
+                            &oldProtection) != FALSE && ok;
     }
     return ok;
+}
+#elif defined(__linux__)
+struct sigaction g_previousSegvAction{};
+bool g_segvHandlerInstalled = false;
+
+static_assert(std::atomic<uint8_t>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+bool SetAliasPageProtection(uintptr_t base, size_t firstPage, size_t lastPage,
+                            bool writable) noexcept
+{
+    const size_t span = (lastPage - firstPage + 1u) * kPageBytes;
+    const int protection = writable ? PROT_READ | PROT_WRITE : PROT_READ;
+    bool ok = true;
+    for (uint32_t view : kGuestMemoryPhysicalViews)
+    {
+        void* host = reinterpret_cast<void*>(
+            base + view + (uintptr_t(firstPage) << kPageShift));
+        ok = mprotect(host, span, protection) == 0 && ok;
+    }
+    return ok;
+}
+
+bool MakeAliasPageWritableFromSignal(uintptr_t base, size_t page) noexcept
+{
+    const uintptr_t offset = uintptr_t(page) << kPageShift;
+    for (uint32_t view : kGuestMemoryPhysicalViews)
+    {
+        void* host = reinterpret_cast<void*>(base + view + offset);
+        if (syscall(SYS_mprotect, host, kPageBytes, PROT_READ | PROT_WRITE) != 0)
+            return false;
+    }
+    return true;
+}
+
+void ForwardSegmentationFault(int signalNumber, siginfo_t* info, void* context) noexcept
+{
+    if (g_previousSegvAction.sa_handler == SIG_IGN)
+    {
+        struct sigaction defaultAction{};
+        defaultAction.sa_handler = SIG_DFL;
+        sigemptyset(&defaultAction.sa_mask);
+        sigaction(signalNumber, &defaultAction, nullptr);
+        syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), signalNumber);
+        return;
+    }
+    if (g_previousSegvAction.sa_handler != SIG_DFL)
+    {
+        if (g_previousSegvAction.sa_flags & SA_SIGINFO)
+            g_previousSegvAction.sa_sigaction(signalNumber, info, context);
+        else
+            g_previousSegvAction.sa_handler(signalNumber);
+        return;
+    }
+
+    sigaction(signalNumber, &g_previousSegvAction, nullptr);
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), signalNumber);
+}
+
+void SnapshotWriteFaultHandler(int signalNumber, siginfo_t* info, void* context) noexcept
+{
+    if (signalNumber != SIGSEGV || !info || info->si_code != SEGV_ACCERR)
+    {
+        ForwardSegmentationFault(signalNumber, info, context);
+        return;
+    }
+
+    const uintptr_t base = g_guestBase.load(std::memory_order_relaxed);
+    if (!base)
+    {
+        ForwardSegmentationFault(signalNumber, info, context);
+        return;
+    }
+
+    const uintptr_t fault = reinterpret_cast<uintptr_t>(info->si_addr);
+    size_t page = kPageCount;
+    for (uint32_t view : kGuestMemoryPhysicalViews)
+    {
+        const uintptr_t trackedBegin = base + view;
+        const uintptr_t trackedEnd = trackedBegin + kTrackedGuestBytes;
+        if (fault >= trackedBegin && fault < trackedEnd)
+        {
+            page = size_t((fault - trackedBegin) >> kPageShift);
+            break;
+        }
+    }
+    if (page >= kPageCount || !g_pageTouched[page].load(std::memory_order_relaxed))
+    {
+        ForwardSegmentationFault(signalNumber, info, context);
+        return;
+    }
+
+    for (;;)
+    {
+        uint8_t state = g_pageState[page].load(std::memory_order_acquire);
+        if (state == 0)
+            return;
+        if (state == 1)
+        {
+            uint8_t expected = 1;
+            if (!g_pageState[page].compare_exchange_weak(
+                    expected, 3, std::memory_order_acq_rel,
+                    std::memory_order_acquire))
+                continue;
+            g_pageGeneration[page].fetch_add(1, std::memory_order_acq_rel);
+            if (!MakeAliasPageWritableFromSignal(base, page))
+            {
+                g_pageState[page].store(1, std::memory_order_release);
+                ForwardSegmentationFault(signalNumber, info, context);
+                return;
+            }
+            g_pageState[page].store(0, std::memory_order_release);
+            return;
+        }
+        if (state != 2 && state != 3)
+        {
+            ForwardSegmentationFault(signalNumber, info, context);
+            return;
+        }
+    }
 }
 #endif
 
@@ -144,7 +271,7 @@ LONG CALLBACK SnapshotWriteFaultHandler(EXCEPTION_POINTERS* exceptionInfo)
 
     g_pageState[page].store(3, std::memory_order_release);
     g_pageGeneration[page].fetch_add(1, std::memory_order_acq_rel);
-    if (!SetAliasPageProtection(base, page, page, PAGE_READWRITE))
+    if (!SetAliasPageProtection(base, page, page, true))
         return EXCEPTION_CONTINUE_SEARCH;
     g_pageState[page].store(0, std::memory_order_release);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -169,7 +296,35 @@ bool EnsureTrackingBase(const uint8_t* guestBase)
     g_guestBase.store(wanted, std::memory_order_release);
     return true;
 }
+#elif defined(__linux__)
+bool EnsureTrackingBase(const uint8_t* guestBase)
+{
+    if (!guestBase)
+        return false;
+    const uintptr_t wanted = reinterpret_cast<uintptr_t>(guestBase);
+    const uintptr_t current = g_guestBase.load(std::memory_order_acquire);
+    if (current == wanted && g_segvHandlerInstalled)
+        return true;
+    if (current && current != wanted)
+        return false;
 
+    if (!g_segvHandlerInstalled)
+    {
+        struct sigaction action{};
+        action.sa_sigaction = SnapshotWriteFaultHandler;
+        action.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGSEGV, &action, &g_previousSegvAction) != 0)
+            return false;
+        g_segvHandlerInstalled = true;
+    }
+
+    g_guestBase.store(wanted, std::memory_order_release);
+    return true;
+}
+#endif
+
+#if defined(_WIN32) || defined(__linux__)
 bool ProtectTrackedPages(const uint8_t* guestBase, size_t firstPage, size_t lastPage)
 {
     const uintptr_t base = reinterpret_cast<uintptr_t>(guestBase);
@@ -206,9 +361,9 @@ bool ProtectTrackedPages(const uint8_t* guestBase, size_t firstPage, size_t last
             g_pageTouched[runEnd].store(1, std::memory_order_release);
         }
 
-        if (!SetAliasPageProtection(base, runBegin, runEnd, PAGE_READONLY))
+        if (!SetAliasPageProtection(base, runBegin, runEnd, false))
         {
-            SetAliasPageProtection(base, runBegin, runEnd, PAGE_READWRITE);
+            SetAliasPageProtection(base, runBegin, runEnd, true);
             for (size_t i = runBegin; i <= runEnd; ++i)
                 g_pageState[i].store(0, std::memory_order_release);
             return false;
@@ -294,7 +449,7 @@ bool GuestMemorySnapshot::Capture(const uint8_t* guestBase, uint32_t address, ui
     uint64_t identity = 0;
     if (TrackedRange(address, bytes))
     {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
         std::lock_guard<std::mutex> lock(g_cacheMutex);
         if (!EnsureTrackingBase(guestBase))
             return false;
@@ -520,7 +675,7 @@ uint64_t GuestSnapshotMissingReadCount() noexcept
 void GuestSnapshotCacheShutdown()
 {
     std::lock_guard<std::mutex> lock(g_cacheMutex);
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     const uintptr_t base = g_guestBase.load(std::memory_order_acquire);
     if (base)
     {
@@ -537,7 +692,7 @@ void GuestSnapshotCacheShutdown()
                    g_pageTouched[page + 1u].load(std::memory_order_acquire))
                 ++page;
             const size_t runEnd = page;
-            SetAliasPageProtection(base, runBegin, runEnd, PAGE_READWRITE);
+            SetAliasPageProtection(base, runBegin, runEnd, true);
             for (size_t i = runBegin; i <= runEnd; ++i)
             {
                 g_pageState[i].store(0, std::memory_order_relaxed);
@@ -547,11 +702,20 @@ void GuestSnapshotCacheShutdown()
             ++page;
         }
     }
+#if defined(_WIN32)
     if (g_vectoredHandler)
     {
         RemoveVectoredExceptionHandler(g_vectoredHandler);
         g_vectoredHandler = nullptr;
     }
+#elif defined(__linux__)
+    if (g_segvHandlerInstalled)
+    {
+        sigaction(SIGSEGV, &g_previousSegvAction, nullptr);
+        g_segvHandlerInstalled = false;
+        g_previousSegvAction = {};
+    }
+#endif
 #endif
     g_guestBase.store(0, std::memory_order_release);
     g_rangeCache.clear();

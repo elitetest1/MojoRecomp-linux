@@ -1,7 +1,13 @@
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <io.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -16,11 +22,14 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <ctime>
 #include <unordered_map>
 #include <vector>
 
@@ -46,6 +55,17 @@
 #include "xex_loader.h"
 
 namespace {
+
+uint32_t HostThreadId()
+{
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentThreadId());
+#elif defined(__linux__)
+    return static_cast<uint32_t>(syscall(SYS_gettid));
+#else
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
+}
 struct MojoLastIndirectCallRecord
 {
     uint32_t target = 0;
@@ -881,6 +901,7 @@ uint32_t MmDeleteKernelStack_x(uint32_t stackBase, uint32_t stackEnd)
 
 std::mutex g_csMapMutex;
 
+#if defined(_WIN32)
 bool NativeCriticalSectionEnabled()
 {
     static const bool enabled = [] {
@@ -889,18 +910,27 @@ bool NativeCriticalSectionEnabled()
     }();
     return enabled;
 }
+#endif
 
 struct HostRecursiveLock
 {
+#if defined(_WIN32)
     CRITICAL_SECTION native{};
+#endif
     std::unique_ptr<std::recursive_mutex> fallback;
     bool useNative = false;
 
+#if defined(_WIN32)
     HostRecursiveLock() : useNative(NativeCriticalSectionEnabled())
+#else
+    HostRecursiveLock()
+#endif
     {
         if (useNative)
         {
+#if defined(_WIN32)
             InitializeCriticalSectionEx(&native, 4000, 0);
+#endif
         }
         else
         {
@@ -910,8 +940,10 @@ struct HostRecursiveLock
 
     ~HostRecursiveLock()
     {
+#if defined(_WIN32)
         if (useNative)
             DeleteCriticalSection(&native);
+#endif
     }
 
     HostRecursiveLock(const HostRecursiveLock&) = delete;
@@ -919,18 +951,26 @@ struct HostRecursiveLock
 
     void lock()
     {
+#if defined(_WIN32)
         if (useNative)
+        {
             EnterCriticalSection(&native);
-        else
-            fallback->lock();
+            return;
+        }
+#endif
+        fallback->lock();
     }
 
     void unlock()
     {
+#if defined(_WIN32)
         if (useNative)
+        {
             LeaveCriticalSection(&native);
-        else
-            fallback->unlock();
+            return;
+        }
+#endif
+        fallback->unlock();
     }
 };
 
@@ -1587,7 +1627,7 @@ bool DrainCurrentThreadApcs()
     g_pendingApcs.clear();
 
     std::vector<PendingXamCompletion> xamQueue;
-    const uint32_t hostThreadId = GetCurrentThreadId();
+    const uint32_t hostThreadId = HostThreadId();
     {
         std::lock_guard lock(g_xamCompletionMutex);
         auto it = g_pendingXamCompletions.begin();
@@ -2862,6 +2902,7 @@ void RtlTimeToTimeFields_x(be<uint64_t>* time, XTIME_FIELDS* fields)
         return;
 
     const uint64_t value = uint64_t(*time);
+#if defined(_WIN32)
     FILETIME fileTime{};
     fileTime.dwLowDateTime = static_cast<DWORD>(value);
     fileTime.dwHighDateTime = static_cast<DWORD>(value >> 32);
@@ -2880,6 +2921,36 @@ void RtlTimeToTimeFields_x(be<uint64_t>* time, XTIME_FIELDS* fields)
     fields->Second = systemTime.wSecond;
     fields->Milliseconds = systemTime.wMilliseconds;
     fields->Weekday = systemTime.wDayOfWeek;
+#else
+    constexpr uint64_t kWindowsToUnixEpoch100ns = 116444736000000000ull;
+    if (value < kWindowsToUnixEpoch100ns)
+    {
+        std::memset(fields, 0, sizeof(*fields));
+        return;
+    }
+    const uint64_t unixMilliseconds = (value - kWindowsToUnixEpoch100ns) / 10000ull;
+    const uint64_t unixSeconds = unixMilliseconds / 1000ull;
+    if (unixSeconds > uint64_t(std::numeric_limits<std::time_t>::max()))
+    {
+        std::memset(fields, 0, sizeof(*fields));
+        return;
+    }
+    const std::time_t timestamp = static_cast<std::time_t>(unixSeconds);
+    std::tm systemTime{};
+    if (!gmtime_r(&timestamp, &systemTime))
+    {
+        std::memset(fields, 0, sizeof(*fields));
+        return;
+    }
+    fields->Year = systemTime.tm_year + 1900;
+    fields->Month = systemTime.tm_mon + 1;
+    fields->Day = systemTime.tm_mday;
+    fields->Hour = systemTime.tm_hour;
+    fields->Minute = systemTime.tm_min;
+    fields->Second = systemTime.tm_sec;
+    fields->Milliseconds = static_cast<uint16_t>(unixMilliseconds % 1000ull);
+    fields->Weekday = systemTime.tm_wday;
+#endif
 }
 
 uint32_t RtlTimeFieldsToTime_x(XTIME_FIELDS* fields, be<uint64_t>* time)
@@ -2887,6 +2958,7 @@ uint32_t RtlTimeFieldsToTime_x(XTIME_FIELDS* fields, be<uint64_t>* time)
     if (!fields || !time)
         return 0;
 
+#if defined(_WIN32)
     SYSTEMTIME systemTime{};
     systemTime.wYear = uint16_t(fields->Year);
     systemTime.wMonth = uint16_t(fields->Month);
@@ -2903,6 +2975,44 @@ uint32_t RtlTimeFieldsToTime_x(XTIME_FIELDS* fields, be<uint64_t>* time)
                            (uint64_t(fileTime.dwHighDateTime) << 32);
     *time = value;
     return 1;
+#else
+    if (fields->Year < 1601 || fields->Month < 1 || fields->Month > 12 ||
+        fields->Day < 1 || fields->Day > 31 || fields->Hour < 0 || fields->Hour > 23 ||
+        fields->Minute < 0 || fields->Minute > 59 || fields->Second < 0 ||
+        fields->Second > 59 || fields->Milliseconds < 0 || fields->Milliseconds > 999)
+        return 0;
+
+    std::tm brokenDown{};
+    brokenDown.tm_year = fields->Year - 1900;
+    brokenDown.tm_mon = fields->Month - 1;
+    brokenDown.tm_mday = fields->Day;
+    brokenDown.tm_hour = fields->Hour;
+    brokenDown.tm_min = fields->Minute;
+    brokenDown.tm_sec = fields->Second;
+    brokenDown.tm_isdst = 0;
+    const std::time_t timestamp = timegm(&brokenDown);
+    if (timestamp < 0)
+        return 0;
+    std::tm normalized{};
+    if (!gmtime_r(&timestamp, &normalized) ||
+        normalized.tm_year != fields->Year - 1900 ||
+        normalized.tm_mon != fields->Month - 1 ||
+        normalized.tm_mday != fields->Day ||
+        normalized.tm_hour != fields->Hour || normalized.tm_min != fields->Minute ||
+        normalized.tm_sec != fields->Second)
+        return 0;
+
+    constexpr uint64_t kWindowsToUnixEpoch100ns = 116444736000000000ull;
+    constexpr uint64_t kTicksPerSecond = 10000000ull;
+    const uint64_t secondsSince1601 = static_cast<uint64_t>(timestamp);
+    if (secondsSince1601 >
+        (std::numeric_limits<uint64_t>::max() - kWindowsToUnixEpoch100ns) /
+            kTicksPerSecond)
+        return 0;
+    *time = kWindowsToUnixEpoch100ns + secondsSince1601 * kTicksPerSecond +
+            uint64_t(fields->Milliseconds) * 10000ull;
+    return 1;
+#endif
 }
 
 uint32_t KeDelayExecutionThread_x(uint32_t mode, uint32_t alertable, be<int64_t>* interval)
@@ -3567,7 +3677,7 @@ uint32_t CompleteXamIoRequest(uint32_t result, uint32_t overlappedAddress)
     const uint32_t event = overlapped->event;
     const uint32_t completionRoutine = overlapped->completionRoutine;
     const uint32_t completionContext = overlapped->completionContext;
-    const uint32_t hostThreadId = GetCurrentThreadId();
+    const uint32_t hostThreadId = HostThreadId();
 
     // Retail code may initialize or inspect the XOVERLAPPED immediately after
     // the export returns. Publishing completion before returning can therefore
@@ -4311,11 +4421,15 @@ uint32_t XamContentFlush_x(const char* rootName, XamOverlapped* overlapped)
             }
 #if defined(_WIN32)
             if (_commit(_fileno(file->fp)) != 0)
+#elif defined(__linux__)
+            if (fsync(fileno(file->fp)) != 0)
+#else
+            if (std::fflush(file->fp) != 0)
+#endif
             {
                 result = kStatusUnsuccessful;
                 break;
             }
-#endif
             ++flushed;
         }
         KLOG("XamContentFlush root='%s' files=%u result=%08X ov=%08X lr=%08X\n",

@@ -15,6 +15,9 @@ struct HostInputState
 
 constexpr uint32_t kHostInputPlayerCount = 2;
 
+// Initialize host input subsystems that require the process main thread.
+void HostInput_Initialize();
+
 // Poll one Xbox 360-style player slot. Player 0 merges Keyboard 1 with the
 // first physical controller; player 1 merges Keyboard 2 with the second.
 // Physical input is neutral while the game window is not the foreground

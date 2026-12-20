@@ -11,6 +11,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
 #endif
 
 namespace mojorecomp::gpu {
@@ -401,6 +403,8 @@ void AsynchronousGpuExecutor::WorkerMain()
 {
 #if defined(_WIN32)
     SetThreadDescription(GetCurrentThread(), L"MojoRecomp Vulkan");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "MojoRecomp Vulkan");
 #endif
 
     for (;;)

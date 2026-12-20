@@ -11,8 +11,8 @@ struct SystemFontAtlas
     std::vector<float> advances;
 };
 
-// Rasterizes an installed Windows UI font into a caller-defined fixed-cell
-// atlas. No font file is copied or distributed with MojoRecomp.
+// Rasterizes an installed host UI font into a caller-defined fixed-cell atlas.
+// No font file is copied or distributed with MojoRecomp.
 bool BuildSystemFontAtlas(uint32_t atlasWidth, uint32_t atlasHeight,
                           uint32_t firstGlyph, uint32_t glyphCount,
                           uint32_t columns, uint32_t cellSize,

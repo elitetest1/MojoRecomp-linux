@@ -1,6 +1,7 @@
 # Local game data and generated code are never versioned.
 /game/
 /games/
+/Crash Of The Titans/
 /userdata/
 /ppc/
 /out/
@@ -108,4 +109,3 @@ launcher/src-tauri/icons/android/
 launcher/src-tauri/icons/ios/
 launcher/src-tauri/icons/*.png
 launcher/src-tauri/icons/icon.icns
-

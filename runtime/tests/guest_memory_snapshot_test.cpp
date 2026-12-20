@@ -8,6 +8,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__linux__)
+#include <linux/memfd.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -69,10 +74,11 @@ int main()
     if (!live || live[7] != 0xEE)
         return Fail("live reads were not restored after snapshot scope");
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     constexpr size_t physicalBytes = 0x10000;
     constexpr uintptr_t physicalViews[] = {
         0xA0000000ull, 0xC0000000ull, 0xE0000000ull};
+#if defined(_WIN32)
     HANDLE process = GetCurrentProcess();
     auto* aliasBase = static_cast<uint8_t*>(VirtualAlloc2(
         process, nullptr, 1ull << 32,
@@ -97,12 +103,52 @@ int main()
         }
     }
     CloseHandle(mapping);
+#else
+    auto* aliasBase = static_cast<uint8_t*>(mmap(
+        nullptr, 1ull << 32, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    if (aliasBase == MAP_FAILED)
+        return Fail("physical-alias test could not reserve guest address space");
+
+    const int mapping = static_cast<int>(syscall(
+        SYS_memfd_create, "mojorecomp-snapshot-test", MFD_CLOEXEC));
+    if (mapping < 0 || ftruncate(mapping, physicalBytes) != 0)
+    {
+        if (mapping >= 0)
+            close(mapping);
+        munmap(aliasBase, 1ull << 32);
+        return Fail("physical-alias test could not create shared backing");
+    }
+    for (uintptr_t view : physicalViews)
+    {
+        void* mapped = mmap(aliasBase + view, physicalBytes,
+                            PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_FIXED | MAP_NORESERVE, mapping, 0);
+        if (mapped == MAP_FAILED)
+        {
+            close(mapping);
+            munmap(aliasBase, 1ull << 32);
+            return Fail("physical-alias test could not map all guest views");
+        }
+    }
+    close(mapping);
+#endif
 
     constexpr uint32_t trackedAddress = 0xA0001000u;
     aliasBase[trackedAddress] = 0x31;
+    const uint64_t missesBefore = GuestSnapshotCacheMissCount();
     GuestMemorySnapshot beforeAliasWrite;
     if (!beforeAliasWrite.Capture(aliasBase, trackedAddress, 1))
         return Fail("tracked alias snapshot capture failed");
+    if (GuestSnapshotCacheMissCount() != missesBefore + 1)
+        return Fail("first tracked alias snapshot did not populate the cache");
+
+    const uint64_t hitsBefore = GuestSnapshotCacheHitCount();
+    GuestMemorySnapshot cachedAlias;
+    if (!cachedAlias.Capture(aliasBase, trackedAddress, 1) ||
+        GuestSnapshotCacheHitCount() != hitsBefore + 1)
+        return Fail("unchanged tracked alias snapshot did not hit the cache");
+
     aliasBase[0xC0001000u] = 0x72;
 
     GuestMemorySnapshot afterAliasWrite;
@@ -112,6 +158,9 @@ int main()
     if (!refreshed || refreshed[0] != 0x72)
         return Fail("write through a physical alias reused stale snapshot bytes");
     GuestSnapshotCacheShutdown();
+#if defined(__linux__)
+    munmap(aliasBase, 1ull << 32);
+#endif
 #endif
 
     std::puts("PASS: guest memory snapshot freezes draw-visible bytes and restores live reads.");
